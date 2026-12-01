@@ -22,8 +22,10 @@ def _load_seed_data(connection: duckdb.DuckDBPyConnection) -> None:
 
     Uses the package's own seed.sql via importlib to work when installed.
     """
-    # Resolve seed.sql relative to this package file
-    seed_path = pathlib.Path(__file__).resolve().parent.parent / "data" / "seed.sql"
+    # Resolve seed.sql relative to the PoC root (two levels up from this file:
+    # src/sce_poc/database.py → PoC root).
+    poC_root = pathlib.Path(__file__).resolve().parent.parent.parent
+    seed_path = poC_root / "data" / "seed.sql"
     seed_text = seed_path.read_text()
     connection.execute(seed_text)
     # Register so downstream SCE code can refer to the relations.
@@ -40,7 +42,7 @@ def get_relation_names() -> list[dict[str, str]]:
     dictionaries with 'key' and 'fqn' fields, since SCE requires canonical
     keys and fully-qualified names for allowlisted objects.
     """
-    base = pathlib.Path(__file__).resolve().parent.parent
+    poC_root = pathlib.Path(__file__).resolve().parent.parent.parent
     return [
         {"key": "sales", "fqn": str(base / "data" / "seed.sql")},
         {"key": "stores", "fqn": str(base / "data" / "seed.sql")},
