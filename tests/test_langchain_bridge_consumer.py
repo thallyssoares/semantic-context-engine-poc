@@ -109,7 +109,8 @@ def test_base_chat_model_bridge_runs_end_to_end_without_transport(tmp_path) -> N
         root=tmp_path,
     )
     assert result["report"]["status"] == "published"
-    assert result["live_provider_executed"] is True
+    assert result["live_provider_executed"] is False
+    assert result["model_executed"] is True
     assert model._calls
     assert any("FamiliesOutput" in call for call in model._calls)
     assert result["runtime"]["catalog_index"]["status"] == "fresh"

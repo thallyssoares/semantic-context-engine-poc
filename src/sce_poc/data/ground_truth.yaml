@@ -13,6 +13,7 @@ correct_preaggregated_joined_target_total: 400
 gross_revenue_coverage_web: "2/2"
 gross_revenue_coverage_store: "0/2"
 daily_inventory_grain_rows: 4
+product_hierarchy_levels: 2
 object_columns:
   sales: [day, store_id, product_id, channel, revenue, revenue_gross, orders, average_ticket]
   stores: [store_id, region, district]
@@ -46,7 +47,64 @@ expected_hierarchies:
 expected_safe_relationships:
   - [sales, stores, [store_id], [store_id], join]
   - [sales, products, [product_id], [product_id], join]
+  - [stores, monthly_targets, [store_id], [store_id], join]
   - [sales, monthly_targets, [store_id, day], [store_id, month], temporal]
   - [sales, daily_inventory, [store_id, product_id, day], [store_id, product_id, day], temporal]
 expected_unsafe_relationships:
   - [sales, monthly_targets, [store_id], [store_id], join]
+  - [sales, daily_inventory, [store_id, product_id], [store_id, product_id], join]
+  - [stores, daily_inventory, [store_id], [store_id], join]
+  - [products, daily_inventory, [product_id], [product_id], join]
+  - [monthly_targets, daily_inventory, [store_id], [store_id], join]
+expected_negative_relationships:
+  - [sales, monthly_targets, [product_id], [store_id], join]
+expected_relationship_metrics:
+  - source: sales
+    target: monthly_targets
+    source_keys: [store_id, day]
+    target_keys: [store_id, month]
+    type: temporal
+    verdict: accepted
+    source_match_rate: 1.0
+    target_match_rate: 1.0
+    source_fanout: 1.0
+    target_fanout: 2.0
+  - source: sales
+    target: daily_inventory
+    source_keys: [store_id, product_id, day]
+    target_keys: [store_id, product_id, day]
+    type: temporal
+    verdict: accepted
+    source_match_rate: 1.0
+    target_match_rate: 0.75
+    source_fanout: 1.0
+    target_fanout: 1.3333333333333333
+  - source: sales
+    target: monthly_targets
+    source_keys: [store_id]
+    target_keys: [store_id]
+    type: join
+    verdict: accepted
+    source_match_rate: 1.0
+    target_match_rate: 1.0
+    source_fanout: 1.0
+    target_fanout: 2.0
+  - source: sales
+    target: daily_inventory
+    source_keys: [store_id, product_id]
+    target_keys: [store_id, product_id]
+    type: join
+    verdict: warning_many_to_many
+    source_fanout: 1.5
+    target_fanout: 1.5
+expected_formulas:
+  sales:
+    average_ticket:
+      operands: [revenue, orders]
+      aggregation: ratio_of_sums
+expected_human_overrides:
+  sales:
+    average_ticket:
+      role: non_additive_measure
+      operands: [revenue, orders]
+      guidance_status: review_required

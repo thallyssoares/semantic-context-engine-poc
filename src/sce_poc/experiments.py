@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
@@ -106,6 +107,7 @@ def _capture(
     profiling: bool = False,
     sampling: bool = False,
     elapsed_seconds: float | None = None,
+    overrides_applied: bool = False,
 ) -> dict[str, Any]:
     out = _artifact_dir(experiment_id, root)
     sql_actual = compute_ground_truth(session.connection)
@@ -114,7 +116,12 @@ def _capture(
     # E08: close the DuckDB connection before any runtime call.
     runtime = session.runtime(close_database=True)
     evaluation = run_full_evaluation(
-        sql_actual, structural, semantic, load_ground_truth(), report=report
+        sql_actual,
+        structural,
+        semantic,
+        load_ground_truth(),
+        report=report,
+        overrides_applied=overrides_applied,
     )
     try:
         sce_version = version("semantic-context-engine")
@@ -150,6 +157,7 @@ def _capture(
         "evaluation": evaluation,
         "runtime": runtime,
         "artifacts": str(out),
+        "namespace": session.namespace,
     }
 
 
@@ -177,6 +185,8 @@ def run_live_demo(
     sampling_enabled: bool = False,
     live_authorized: bool = False,
     namespace: str = "poc_byol",
+    experiment_id: str = "e02-metadata-only-live",
+    comparison_label: str | None = None,
     root: Path | None = None,
 ) -> dict[str, Any]:
     """Run against caller-owned, pre-instantiated model(s); no factory or env routing."""
@@ -184,6 +194,8 @@ def run_live_demo(
         raise ValueError(
             "Pass an already-instantiated StructuredLLM or LangChain BaseChatModel"
         )
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", experiment_id):
+        raise ValueError("experiment_id must be a short path-safe identifier")
     selected_llm = _safe_model(llm)
     selected_enrichment = _safe_model(enrichment_llm)
     selected_relations = _safe_model(relations_llm)
@@ -211,6 +223,7 @@ def run_live_demo(
         # If both layers share one adapter, record it once; otherwise retain
         # separate route identities without claiming provider transport counts.
         model_evidence = {
+            "comparison_label": comparison_label,
             "shared": _model_evidence(selected_llm),
             "enrichment": _model_evidence(selected_enrichment),
             "relations": _model_evidence(selected_relations),
@@ -218,12 +231,16 @@ def run_live_demo(
         result = _capture(
             session,
             report,
-            "e02-metadata-only-live",
+            experiment_id,
             root=root,
             model=model_evidence,
+            sampling=sampling_enabled,
             elapsed_seconds=time.perf_counter() - started,
         )
-        result["live_provider_executed"] = True
+        result["live_provider_executed"] = any(
+            not _is_deterministic_fake(model) for model in selected_models
+        )
+        result["model_executed"] = True
         return result
     finally:
         session.close()
@@ -445,13 +462,66 @@ def compare_models(
 ) -> list[dict[str, Any]]:
     """Opt-in caller-controlled comparisons; each model gets isolated storage."""
     results = []
-    for label, model in models:
-        namespace = (
-            f"poc_compare_{''.join(c for c in label.lower() if c.isalnum())[:20]}"
+    for index, (label, model) in enumerate(models):
+        slug = "".join(c for c in label.lower() if c.isalnum())[:12] or "model"
+        label_digest = hashlib.sha256(f"{index}:{label}".encode()).hexdigest()[:8]
+        namespace = f"poc_compare_{slug}_{label_digest}"
+        result = run_live_demo(
+            model,
+            namespace=namespace,
+            experiment_id=f"e06-model-comparison-{slug}-{label_digest}",
+            comparison_label=label,
+            root=root,
+            live_authorized=live_authorized,
         )
-        results.append(
-            run_live_demo(
-                model, namespace=namespace, root=root, live_authorized=live_authorized
-            )
-        )
+        result["comparison_label"] = label
+        results.append(result)
     return results
+
+
+def experiment_human_override_precedence(
+    root: Path | None = None,
+) -> dict[str, Any]:
+    """Verify a synthetic human formula override wins in runtime guidance."""
+    model = DeterministicFakeLLM()
+    session = CatalogSession.create(namespace="poc_override_precedence", llm=model)
+    session.registry.save_overrides(
+        {
+            "schema_version": 1,
+            "relationships": [],
+            "objects": {
+                "sales": {
+                    "columns": {
+                        "average_ticket": {
+                            "role": "non_additive_measure",
+                            "formula": {
+                                "recompute_from": ["revenue", "orders"],
+                                "aggregation": "ratio_of_sums",
+                            },
+                        }
+                    }
+                }
+            },
+            "reviewer": "synthetic-fixture-review",
+        }
+    )
+    started = time.perf_counter()
+    try:
+        report = session.sync(enrich=True, relations=True)
+        result = _capture(
+            session,
+            report,
+            "override-precedence-control",
+            root=root,
+            model=model,
+            elapsed_seconds=time.perf_counter() - started,
+            overrides_applied=True,
+        )
+        checks = result["evaluation"]["catalog_evaluation"]["checks"]
+        result["passed"] = (
+            report.get("status") == "published"
+            and checks["human_override_precedence"]["status"] == "pass"
+        )
+        return result
+    finally:
+        session.close()

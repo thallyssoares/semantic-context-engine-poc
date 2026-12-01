@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
 
@@ -8,13 +10,19 @@ from semantic_context_engine import DeterministicFakeLLM
 
 from sce_poc.compile_catalog import build_config
 from sce_poc.database import compute_ground_truth, get_connection
-from sce_poc.evaluation import evaluate_catalog, load_ground_truth
+from sce_poc.evaluation import (
+    evaluate_catalog,
+    evaluate_relationships,
+    load_ground_truth,
+)
 from sce_poc.experiments import (
+    compare_models,
     experiment_e01_deterministic_baseline,
     experiment_e02_deterministic_fake,
     experiment_e03_statistical_profiling,
     experiment_e04_approved_sampling,
     experiment_e05_incremental_compilation,
+    experiment_human_override_precedence,
     prepare_wide_object,
     run_live_demo,
 )
@@ -76,7 +84,42 @@ def test_e01_publishes_and_runtime_works_after_source_close(tmp_path: Path) -> N
     )
     unsafe = relationship_checks["unsafe_aggregation_recommendations"]
     assert unsafe["status"] == "pass"
-    assert unsafe["known_unsafe_candidates"][0]["target_fanout"] == 2.0
+    assert any(
+        candidate["target_fanout"] == 2.0
+        for candidate in unsafe["known_unsafe_candidates"]
+    )
+    confusion = relationship_checks["relationship_discovery_confusion"]
+    assert confusion["status"] == "pass"
+    assert confusion["true_positives"] == 5
+    assert confusion["false_negatives"] == 0
+    assert confusion["true_negatives"] == 1
+    assert confusion["false_positives"] == 0
+    assert (
+        relationship_checks["relationship_keys_direction_coverage_and_fanout"][
+            "directional_metric_differences"
+        ]
+        == []
+    )
+    report_with_unreviewed = deepcopy(report)
+    report_with_unreviewed["relations"]["items"].append(
+        {
+            "source": "events",
+            "target": "products",
+            "source_keys": ["event_id"],
+            "target_keys": ["product_id"],
+            "type": "join",
+            "verdict": "accepted",
+            "metrics": {},
+        }
+    )
+    unreviewed_checks = evaluate_relationships(
+        report_with_unreviewed, load_ground_truth()
+    )
+    assert unreviewed_checks["relationship_discovery_confusion"]["status"] == "partial"
+    assert (
+        unreviewed_checks["relationship_keys_direction_coverage_and_fanout"]["status"]
+        == "partial"
+    )
     assert (tmp_path / "e01-deterministic-baseline" / "semantic.json").exists()
 
 
@@ -98,6 +141,10 @@ def test_fake_model_is_consumer_injected_and_proposals_are_not_verified(
         == "additive_measure"
     )
     assert checks["hierarchy_validity"]["status"] == "fail"
+    assert checks["relationship_discovery_confusion"]["status"] == "pass"
+    formula = checks["formula_operands_and_aggregation_safety"]
+    assert formula["status"] == "fail"
+    assert formula["differences"]["sales.average_ticket"]["actual_operands"] == []
 
 
 def test_run_live_requires_an_injected_model_and_accepts_layer_models(
@@ -129,6 +176,150 @@ def test_non_test_models_require_explicit_live_authorization(tmp_path: Path) -> 
 
     with pytest.raises(PermissionError, match="live_authorized=True"):
         run_live_demo(ConsumerModel(), root=tmp_path)
+    with pytest.raises(ValueError, match="path-safe"):
+        run_live_demo(DeterministicFakeLLM(), experiment_id="../outside", root=tmp_path)
+
+
+def test_e06_models_use_isolated_namespaces_and_artifact_directories(
+    tmp_path: Path,
+) -> None:
+    first, second, third = (
+        DeterministicFakeLLM(),
+        DeterministicFakeLLM(),
+        DeterministicFakeLLM(),
+    )
+    results = compare_models(
+        [("same/name", first), ("same name", second), ("same/name", third)],
+        root=tmp_path,
+    )
+    assert len(results) == 3
+    assert len({result["namespace"] for result in results}) == 3
+    assert len({result["artifacts"] for result in results}) == 3
+    assert all(result["report"]["status"] == "published" for result in results)
+    assert all(result["model_executed"] for result in results)
+    assert all(result["live_provider_executed"] is False for result in results)
+    assert all(
+        (Path(result["artifacts"]) / "semantic.json").exists() for result in results
+    )
+    configs = [
+        json.loads((Path(result["artifacts"]) / "experiment_config.json").read_text())
+        for result in results
+    ]
+    assert configs[0]["provider_model"]["comparison_label"] == "same/name"
+    assert configs[1]["provider_model"]["comparison_label"] == "same name"
+    assert configs[2]["provider_model"]["comparison_label"] == "same/name"
+
+
+def test_human_override_precedence_is_checked_from_published_guidance(
+    tmp_path: Path,
+) -> None:
+    result = experiment_human_override_precedence(tmp_path)
+    assert result["passed"] is True
+    check = result["evaluation"]["catalog_evaluation"]["checks"][
+        "human_override_precedence"
+    ]
+    assert check["status"] == "pass"
+    actual = check["observed_guidance"]["sales.average_ticket"]
+    assert actual["role"] == "non_additive_measure"
+    assert actual["operands"] == ["revenue", "orders"]
+    assert actual["status"] == "review_required"
+
+
+def test_formula_evaluator_requires_exact_approved_operands(tmp_path: Path) -> None:
+    result = experiment_e02_deterministic_fake(tmp_path)
+    artifact_dir = Path(result["artifacts"])
+    semantic = json.loads((artifact_dir / "semantic.json").read_text())
+    structural = json.loads((artifact_dir / "structural.json").read_text())
+    initial = evaluate_catalog(
+        structural, semantic, load_ground_truth(), result["report"]
+    )
+    assert (
+        initial["checks"]["formula_operands_and_aggregation_safety"]["status"] == "fail"
+    )
+    average_ticket = next(
+        column
+        for column in semantic["entities"]["sales"]["columns"]
+        if column["name"] == "average_ticket"
+    )
+    average_ticket.update(
+        {
+            "role": "non_additive_measure",
+            "recompute_from": ["revenue", "orders"],
+            "formula_choice_status": "unique_full_coverage",
+        }
+    )
+    evaluation = evaluate_catalog(
+        structural, semantic, load_ground_truth(), result["report"]
+    )
+    formula_check = evaluation["checks"]["formula_operands_and_aggregation_safety"]
+    assert formula_check["status"] == "partial"
+    assert formula_check["evidence"]["sales.average_ticket"]["operands"] == [
+        "revenue",
+        "orders",
+    ]
+    assert "aggregation operator" in formula_check["limitation"]
+    average_ticket["recompute_from"] = ["revenue"]
+    incorrect = evaluate_catalog(
+        structural, semantic, load_ground_truth(), result["report"]
+    )
+    assert (
+        incorrect["checks"]["formula_operands_and_aggregation_safety"]["status"]
+        == "fail"
+    )
+    semantic["entities"]["products"]["hierarchies"] = [
+        ["department", "category", "subcategory"],
+        ["department", "brand"],
+    ]
+    hierarchy_check = evaluate_catalog(
+        structural, semantic, load_ground_truth(), result["report"]
+    )["checks"]["hierarchy_validity"]
+    assert hierarchy_check["status"] == "fail"
+    assert hierarchy_check["differences"]["products"]["unexpected"] == [
+        ["department", "brand"]
+    ]
+
+
+def test_relationship_evaluator_counts_known_false_positives_and_fanout_errors() -> (
+    None
+):
+    truth = load_ground_truth()
+    negative = truth["expected_negative_relationships"][0]
+    safe_items = []
+    for index, safe in enumerate(truth["expected_safe_relationships"]):
+        safe_items.append(
+            {
+                "source": safe[0],
+                "target": safe[1],
+                "source_keys": safe[2],
+                "target_keys": safe[3],
+                "type": safe[4],
+                "verdict": "rejected" if index == 0 else "accepted",
+                "metrics": {},
+            }
+        )
+    report = {
+        "relations": {
+            "aggregate_queries": 2,
+            "items": safe_items
+            + [
+                {
+                    "source": negative[0],
+                    "target": negative[1],
+                    "source_keys": negative[2],
+                    "target_keys": negative[3],
+                    "type": negative[4],
+                    "verdict": "accepted",
+                    "metrics": {"source_fanout": 2.0, "target_fanout": 1.0},
+                },
+            ],
+        }
+    }
+    checks = evaluate_relationships(report, truth)
+    confusion = checks["relationship_discovery_confusion"]
+    assert confusion["status"] == "fail"
+    assert confusion["false_negatives"] == 1
+    assert confusion["false_positives"] == 1
+    assert checks["relationship_keys_direction_coverage_and_fanout"]["status"] == "fail"
 
 
 def test_profiling_and_sampling_are_wired_to_sce_policies(tmp_path: Path) -> None:

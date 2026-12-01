@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from decimal import Decimal, InvalidOperation
 from importlib.resources import files
 from pathlib import Path
@@ -44,11 +43,14 @@ def compare_sql_ground_truth(
         "gross_revenue_coverage_web",
         "gross_revenue_coverage_store",
         "daily_inventory_grain_rows",
+        "product_hierarchy_levels",
     )
     differences = {
         key: {"actual": str(actual.get(key)), "expected": expected.get(key)}
         for key in keys
-        if key in expected and not _equal(actual.get(key), expected[key])
+        if key not in actual
+        or key not in expected
+        or not _equal(actual[key], expected[key])
     }
     return {
         "status": "pass" if not differences else "fail",
@@ -63,6 +65,8 @@ def evaluate_catalog(
     semantic: dict[str, Any] | None,
     ground_truth: dict[str, Any] | None = None,
     report: dict[str, Any] | None = None,
+    *,
+    overrides_applied: bool = False,
 ) -> dict[str, Any]:
     """Report independently checkable coverage and explicit unsupported areas."""
     truth = ground_truth or load_ground_truth()
@@ -145,9 +149,17 @@ def evaluate_catalog(
             entity = entities.get(key)
             if entity is None:
                 grain_errors[key] = "missing_semantic_entity"
-            elif set(entity.get("grain", [])) != set(expected):
+                continue
+            grain = entity.get("grain", [])
+            structural_columns = set((objects.get(key, {}).get("columns") or {}).keys())
+            if (
+                not isinstance(grain, list)
+                or len(grain) != len(set(grain))
+                or not set(grain) <= structural_columns
+                or set(grain) != set(expected)
+            ):
                 grain_errors[key] = {
-                    "actual": entity.get("grain"),
+                    "actual": grain,
                     "expected": expected,
                 }
         checks["grain_and_temporal_columns"] = {
@@ -175,11 +187,26 @@ def evaluate_catalog(
 
         time_differences = {}
         for key, expected_time in truth.get("expected_time_columns", {}).items():
-            actual_time = entities.get(key, {}).get("time_column")
-            if actual_time != expected_time:
+            entity = entities.get(key, {})
+            actual_time = entity.get("time_column")
+            structural_types = objects.get(key, {}).get("columns", {})
+            dtype = str(structural_types.get(actual_time, {}).get("data_type", ""))
+            roles = {
+                col.get("name"): col.get("role")
+                for col in entity.get("columns", [])
+                if isinstance(col, dict)
+            }
+            if (
+                actual_time != expected_time
+                or actual_time not in structural_types
+                or not any(token in dtype.upper() for token in ("DATE", "TIME"))
+                or roles.get(actual_time) != "date"
+            ):
                 time_differences[key] = {
                     "actual": actual_time,
                     "expected": expected_time,
+                    "actual_type": dtype,
+                    "actual_role": roles.get(actual_time),
                 }
         checks["grain_and_temporal_columns"]["time_column_differences"] = (
             time_differences
@@ -187,20 +214,65 @@ def evaluate_catalog(
         if time_differences:
             checks["grain_and_temporal_columns"]["status"] = "fail"
 
-        formula_items = entities.get("sales", {}).get("formula_coverage", [])
-        formula_found = any(
-            isinstance(item, dict)
-            and "average_ticket" in json.dumps(item, sort_keys=True)
-            for item in formula_items
-        )
+        formula_differences: dict[str, Any] = {}
+        formula_evidence: dict[str, Any] = {}
+        for object_key, expected_columns in truth.get("expected_formulas", {}).items():
+            entity = entities.get(object_key)
+            if entity is None:
+                formula_differences[object_key] = "missing_semantic_entity"
+                continue
+            formula_columns = {
+                item.get("name"): item
+                for item in entity.get("columns", [])
+                if isinstance(item, dict)
+            }
+            for column_name, expected_formula in expected_columns.items():
+                column = formula_columns.get(column_name)
+                if column is None:
+                    formula_differences[f"{object_key}.{column_name}"] = (
+                        "missing_semantic_column"
+                    )
+                    continue
+                operands = column.get("recompute_from", [])
+                candidates = column.get("recompute_candidates", [])
+                choice_status = column.get("formula_choice_status", "unverified")
+                correct_operands = sorted(operands) == sorted(
+                    expected_formula.get("operands", [])
+                )
+                approved_choice = choice_status in {
+                    "unique_full_coverage",
+                    "human_approved",
+                }
+                formula_evidence[f"{object_key}.{column_name}"] = {
+                    "role": column.get("role"),
+                    "operands": operands,
+                    "candidates": candidates,
+                    "choice_status": choice_status,
+                    "expected_aggregation": expected_formula.get("aggregation"),
+                    "aggregation_operator_recorded": False,
+                }
+                if (
+                    column.get("role") != "non_additive_measure"
+                    or not correct_operands
+                    or not approved_choice
+                ):
+                    formula_differences[f"{object_key}.{column_name}"] = {
+                        "actual_role": column.get("role"),
+                        "actual_operands": operands,
+                        "choice_status": choice_status,
+                        "expected": expected_formula,
+                    }
         checks["formula_operands_and_aggregation_safety"] = {
-            "status": "pass" if formula_found else "fail",
-            "expected_formula_column": "average_ticket",
-            "correct_calculation": "SUM(revenue) / SUM(orders)",
+            "status": "partial" if not formula_differences else "fail",
+            "differences": formula_differences,
+            "evidence": formula_evidence,
+            "limitation": (
+                "the semantic artifact records selected operands but not the aggregation operator; "
+                "ratio-of-sums is independently verified only by the SQL ground-truth check"
+            ),
             "naive_mean_of_average_ticket": str(
                 truth.get("incorrect_mean_of_ticket_values")
             ),
-            "formula_evidence_found": formula_found,
         }
 
         hierarchy_differences = {}
@@ -209,12 +281,30 @@ def evaluate_catalog(
             actual_normalized = [
                 list(item) for item in actual if isinstance(item, (list, tuple))
             ]
-            for expected in expected_hierarchies:
-                if expected not in actual_normalized:
-                    hierarchy_differences[key] = {
-                        "actual": actual_normalized,
-                        "expected": expected_hierarchies,
-                    }
+            expected_normalized = [list(item) for item in expected_hierarchies]
+            missing_hierarchies = [
+                path for path in expected_normalized if path not in actual_normalized
+            ]
+            unexpected_hierarchies = [
+                path for path in actual_normalized if path not in expected_normalized
+            ]
+            valid_columns = set((objects.get(key, {}).get("columns") or {}).keys())
+            invalid_references = sorted(
+                {
+                    column
+                    for hierarchy in actual_normalized
+                    for column in hierarchy
+                    if column not in valid_columns
+                }
+            )
+            if missing_hierarchies or unexpected_hierarchies or invalid_references:
+                hierarchy_differences[key] = {
+                    "actual": actual_normalized,
+                    "expected": expected_normalized,
+                    "missing": missing_hierarchies,
+                    "unexpected": unexpected_hierarchies,
+                    "invalid_references": invalid_references,
+                }
         checks["hierarchy_validity"] = {
             "status": "pass" if not hierarchy_differences else "fail",
             "differences": hierarchy_differences,
@@ -231,10 +321,9 @@ def evaluate_catalog(
             }
         else:
             checks.update(evaluate_relationships(report, truth))
-        checks["human_override_precedence"] = {
-            "status": "unsupported",
-            "reason": "this deterministic PoC run does not install a human override",
-        }
+        checks["human_override_precedence"] = evaluate_override_precedence(
+            report, truth, overrides_applied=overrides_applied
+        )
     return {
         "checks": checks,
         "human_review_required": ["semantic descriptions and business meaning"],
@@ -252,19 +341,24 @@ def _relationship_signature(item: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _truth_signatures(rows: list[Any]) -> set[tuple[Any, ...]]:
+    signatures = set()
+    for row in rows:
+        if isinstance(row, (list, tuple)) and len(row) >= 5:
+            signatures.add((row[0], row[1], tuple(row[2]), tuple(row[3]), row[4]))
+    return signatures
+
+
 def evaluate_relationships(
     report: dict[str, Any], truth: dict[str, Any]
 ) -> dict[str, Any]:
     relation_report = report.get("relations") or {}
     items = relation_report.get("items", [])
-    safe_expected = {
-        (row[0], row[1], tuple(row[2]), tuple(row[3]), row[4])
-        for row in truth.get("expected_safe_relationships", [])
-    }
-    unsafe_expected = {
-        (row[0], row[1], tuple(row[2]), tuple(row[3]), row[4])
-        for row in truth.get("expected_unsafe_relationships", [])
-    }
+    safe_expected = _truth_signatures(truth.get("expected_safe_relationships", []))
+    unsafe_expected = _truth_signatures(truth.get("expected_unsafe_relationships", []))
+    negative_expected = _truth_signatures(
+        truth.get("expected_negative_relationships", [])
+    )
     by_signature = {
         _relationship_signature(item): item for item in items if isinstance(item, dict)
     }
@@ -277,6 +371,34 @@ def evaluate_relationships(
         if signature in by_signature
         and by_signature[signature].get("verdict") != "accepted"
     )
+    false_positives = sorted(
+        repr(signature)
+        for signature in negative_expected
+        if signature in by_signature
+        and by_signature[signature].get("verdict") == "accepted"
+    )
+    true_positives = sum(
+        signature in by_signature
+        and by_signature[signature].get("verdict") == "accepted"
+        for signature in safe_expected
+    )
+    true_negatives = sum(
+        signature not in by_signature
+        or by_signature[signature].get("verdict") != "accepted"
+        for signature in negative_expected
+    )
+    unreviewed_accepted = [
+        {
+            "signature": repr(signature),
+            "verdict": item.get("verdict"),
+            "metrics": item.get("metrics", {}),
+        }
+        for signature, item in by_signature.items()
+        if item.get("verdict") == "accepted"
+        and signature not in safe_expected
+        and signature not in unsafe_expected
+        and signature not in negative_expected
+    ]
     unsafe_details: list[dict[str, Any]] = []
     unsafe_violations = []
     for signature in unsafe_expected:
@@ -286,7 +408,7 @@ def evaluate_relationships(
                 {"signature": repr(signature), "status": "not_proposed"}
             )
             continue
-        safety = item.get("aggregation_safety", {})
+        safety = item.get("aggregation_safety") or {}
         metrics = item.get("metrics", {})
         unsafe_details.append(
             {
@@ -301,6 +423,44 @@ def evaluate_relationships(
             "recommended_preaggregation"
         ):
             unsafe_violations.append(repr(signature))
+    fanout_differences: list[dict[str, Any]] = []
+    for expected in truth.get("expected_relationship_metrics", []):
+        signature = (
+            expected.get("source"),
+            expected.get("target"),
+            tuple(expected.get("source_keys", [])),
+            tuple(expected.get("target_keys", [])),
+            expected.get("type"),
+        )
+        item = by_signature.get(signature)
+        if item is None:
+            fanout_differences.append(
+                {"signature": repr(signature), "reason": "candidate_not_reported"}
+            )
+            continue
+        metrics = item.get("metrics", {})
+        differences = {
+            field: {"actual": metrics.get(field), "expected": expected[field]}
+            for field in (
+                "source_match_rate",
+                "target_match_rate",
+                "source_fanout",
+                "target_fanout",
+            )
+            if field in expected and not _equal(metrics.get(field), expected[field])
+        }
+        if (
+            expected.get("verdict") is not None
+            and item.get("verdict") != expected["verdict"]
+        ):
+            differences["verdict"] = {
+                "actual": item.get("verdict"),
+                "expected": expected["verdict"],
+            }
+        if differences:
+            fanout_differences.append(
+                {"signature": repr(signature), "differences": differences}
+            )
     unexpected_accepted = [
         {
             "signature": repr(signature),
@@ -308,19 +468,43 @@ def evaluate_relationships(
             "verdict": item.get("verdict"),
         }
         for signature, item in by_signature.items()
-        if item.get("verdict") == "accepted" and signature not in safe_expected
+        if item.get("verdict") == "accepted"
+        and signature not in safe_expected
+        and signature not in unsafe_expected
+        and signature not in negative_expected
     ]
+    confusion_status = (
+        "fail"
+        if missing or not_accepted or false_positives
+        else "partial"
+        if unreviewed_accepted
+        else "pass"
+    )
     return {
         "relationship_keys_direction_coverage_and_fanout": {
-            "status": "pass" if not (missing or not_accepted) else "fail",
+            "status": "fail"
+            if missing or not_accepted or fanout_differences
+            else "partial"
+            if unreviewed_accepted
+            else "pass",
             "expected_safe_relationships_missing": missing,
             "expected_relationships_not_accepted": not_accepted,
+            "directional_metric_differences": fanout_differences,
             "unexpected_accepted_candidates": unexpected_accepted,
             "aggregate_queries": relation_report.get("aggregate_queries"),
             "note": (
-                "Unexpected accepted candidates need semantic review; absence from the "
-                "fixture truth set alone does not prove a false positive."
+                "Candidates outside the explicit positive/negative fixture truth are "
+                "unclassified, not automatically false positives."
             ),
+        },
+        "relationship_discovery_confusion": {
+            "status": confusion_status,
+            "true_positives": true_positives,
+            "false_negatives": len(missing) + len(not_accepted),
+            "true_negatives": true_negatives,
+            "false_positives": len(false_positives),
+            "false_positive_signatures": false_positives,
+            "unreviewed_accepted_candidates": unreviewed_accepted,
         },
         "unsafe_aggregation_recommendations": {
             "status": "pass" if not unsafe_violations else "fail",
@@ -330,15 +514,78 @@ def evaluate_relationships(
     }
 
 
+def evaluate_override_precedence(
+    report: dict[str, Any] | None,
+    truth: dict[str, Any],
+    *,
+    overrides_applied: bool,
+) -> dict[str, Any]:
+    if not overrides_applied:
+        return {
+            "status": "unsupported",
+            "reason": "this run did not install a human override",
+        }
+    expected = truth.get("expected_human_overrides", {})
+    items = ((report or {}).get("relations") or {}).get("items", [])
+    actual_guidance = [
+        guidance
+        for item in items
+        if isinstance(item, dict)
+        for guidance in item.get("measure_guidance", [])
+        if isinstance(guidance, dict)
+    ]
+    differences = {}
+    observed = {}
+    for object_key, columns in expected.items():
+        for column_name, override in columns.items():
+            key = f"{object_key}.{column_name}"
+            matches = [
+                item
+                for item in actual_guidance
+                if item.get("object") == object_key
+                and item.get("column") == column_name
+            ]
+            match = next(
+                (
+                    item
+                    for item in matches
+                    if item.get("role") == override.get("role")
+                    and sorted(item.get("operands", []))
+                    == sorted(override.get("operands", []))
+                ),
+                None,
+            )
+            observed[key] = matches[0] if matches else None
+            if match is None or match.get("status") != override.get("guidance_status"):
+                differences[key] = {
+                    "expected": override,
+                    "actual": matches[0] if matches else None,
+                }
+    return {
+        "status": "pass" if expected and not differences else "fail",
+        "differences": differences,
+        "observed_guidance": observed,
+        "note": "verified from published relation guidance; source semantic proposal remains unchanged",
+    }
+
+
 def run_full_evaluation(
     sql_actual: dict[str, Any],
     structural: dict[str, Any] | None,
     semantic: dict[str, Any] | None,
     ground_truth: dict[str, Any] | None = None,
     report: dict[str, Any] | None = None,
+    *,
+    overrides_applied: bool = False,
 ) -> dict[str, Any]:
     truth = ground_truth or load_ground_truth()
     return {
         "sql_ground_truth": compare_sql_ground_truth(sql_actual, truth),
-        "catalog_evaluation": evaluate_catalog(structural, semantic, truth, report),
+        "catalog_evaluation": evaluate_catalog(
+            structural,
+            semantic,
+            truth,
+            report,
+            overrides_applied=overrides_applied,
+        ),
     }
