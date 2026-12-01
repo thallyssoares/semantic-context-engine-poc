@@ -1,0 +1,13 @@
+# Independent numerical ground-truth for PoC synthetic dataset
+sales_row_count: 4
+distinct_day_store_product_combinations: 3
+distinct_day_store_product_channel_combinations: 4
+revenue: 400
+orders: 12
+correct_average_ticket: 400 / 12
+incorrect_mean_of_ticket_values: 40
+monthly_target_total: 400
+incorrect_naive_joined_target_total: 700
+correct_preaggregated_joined_target_total: 400
+gross_revenue_coverage_web: 2/2
+gross_revenue_coverage_store: 0/2

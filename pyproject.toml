@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "semantic-context-engine-poc"
+version = "0.1.0"
+description = "Independent PoC for Semantic Context Engine consumption"
+requires-python = ">=3.10"
+dependencies = [
+    "semantic-context-engine @ git+https://github.com/thallyssoares/semantic-context-engine.git@52bef8ad2e00f1730b0b6d13c812005252a6dc73[duckdb,langchain]",
+]
+
+[project.optional-dependencies]
+langchain = ["langchain-core", "langchain-openrouter"]
+
+[project.metadata-dependencies]

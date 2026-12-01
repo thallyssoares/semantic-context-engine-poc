@@ -1,0 +1,17 @@
+# Ignore runtime artifacts and experiment outputs
+runs/
+*.db
+*.sql
+*.parquet
+*.json
+# Ignore Python virtual environment
+venv/
+env/
+# Ignore local secrets
+.secrets/
+# Ignore DuckDB WAL files
+*.wal
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/
