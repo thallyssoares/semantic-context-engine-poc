@@ -1,5 +1,9 @@
 # Ignore runtime artifacts and experiment outputs
 runs/
+build/
+dist/
+*.egg-info/
+.venv/
 *.db
 *.parquet
 *.json
@@ -14,3 +18,4 @@ env/
 __pycache__/
 *.pyc
 .pytest_cache/
+.mypy_cache/

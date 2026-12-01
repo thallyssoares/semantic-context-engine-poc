@@ -1,181 +1,457 @@
-"""Experiment harness for the SCE PoC.
+"""Bounded PoC experiments; live execution only occurs after explicit injection."""
 
-Each experiment is a self-contained function that:
-- Uses only the public SCE API
-- Produces deterministic ground-truth checks
-- Records errors/gaps without live provider calls
-- Writes artifacts to `runs/experiment-id/` locally
+from __future__ import annotations
 
-No paid provider calls are made here; those are opt-in and authorized
-separately as per the PoC plan.
-"""
-
+import hashlib
 import json
+import time
+from datetime import datetime, timezone
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from datetime import datetime
+from typing import Any
 
-from sce_poc.database import get_connection, get_relation_names
-from sce_poc.compile_catalog import compile_catalog
-from sce_poc.inspect_catalog import load_runtime, run_full_evaluation
-from sce_poc.evaluation import load_ground_truth
+from semantic_context_engine import DeterministicFakeLLM, LangChainStructuredLLM
 
-
-def experiment_e01_deterministic_baseline():
-    """E01 — Deterministic baseline: no LLM.
-
-    Confirms:
-    - Structural snapshots are generated.
-    - No LLM calls occur (core StructuredLLM pathway).
-    - Deterministic evidence is distinguishable from model-generated knowledge.
-    - Catalog storage and runtime function correctly.
-    """
-    run_dir = Path("runs") / "e01-deterministic-baseline"
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    result = compile_catalog(sampling_enabled=False, llm=None)
-    report = result["report"]
-    runtime = result["runtime_index"]
-
-    # Save artifacts
-    (run_dir / "structural.json").write_text(json.dumps(report, indent=2, default=str))
-    (run_dir / "runtime_index.json").write_text(json.dumps(runtime, indent=2, default=str))
-
-    # Ground-truth checks
-    errors = []
-    tj = report.get("target_join_outcomes", {})
-    if tj.get("reference") != 400:
-        errors.append(f"reference join: expected 400, got {tj.get('reference')}")
-    if report.get("object_count") != 4:
-        errors.append(f"object_count: expected 4, got {report.get('object_count')}")
-
-    with open(run_dir / "evaluation_results.json", "w") as f:
-        json.dump({"errors": errors, "passed": len(errors) == 0}, f, indent=2)
-
-    return {"errors": errors, "passed": len(errors) == 0}
+from sce_poc.compile_catalog import CatalogSession
+from sce_poc.database import compute_ground_truth
+from sce_poc.evaluation import load_ground_truth, run_full_evaluation
 
 
-def experiment_e02_metadata_only_live():
-    """E02 — Metadata-only live compilation.
+def _json_default(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
 
-    Uses a real consumer-instantiated model (protocol-only, no provider
-    credentials inside SCE).  Disables sampling and optional profiling.
-    Inspects the actual model-generated semantic artifact.
-    """
-    run_dir = Path("runs") / "e02-metadata-only-live"
-    run_dir.mkdir(parents=True, exist_ok=True)
 
-    # Consumer-owned protocol model; implements .generate so SCE can call it
-    # via the core StructuredLLM pathway.  No langchain_core dependency.
-    class _ProtocolModel:
-        model_name = "poc-protocol-model"
-        prompt_version = "sce-semantic-v1"
-
-        def generate(self, stage, context, schema, *, timeout_seconds=30):
-            return {
-                "schema_version": "semantic-output-v1",
-                "status": "proposed",
-                "generated_at": "2026-01-01T00:00:00Z",
-                "key": context.get("key", "unknown"),
-                "description": "synthetic",
-                "synonyms": [],
-            }
-
-    model = _ProtocolModel()
-
-    result = compile_catalog(
-        llm=model,
-        enrichment_llm=model,
-        relations_llm=False,  # deterministic only
-        sampling_enabled=False,
+def _write(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(value, indent=2, default=_json_default) + "\n", encoding="utf-8"
     )
-    report = result["report"]
-    runtime = result["runtime_index"]
 
-    (run_dir / "structural.json").write_text(json.dumps(report, indent=2, default=str))
-    (run_dir / "runtime_index.json").write_text(json.dumps(runtime, indent=2, default=str))
 
-    # Save the model identity for transparency
-    with open(run_dir / "model_identity.json", "w") as f:
-        json.dump({"model_name": model.model_name, "type": type(model).__name__}, f, indent=2)
-
-    # Evaluate against ground truth
-    ground_truth_path = Path("data/ground_truth.yaml")
-    if ground_truth_path.exists():
-        import yaml
-        ground_truth = yaml.safe_load(ground_truth_path.read_text())
-        eval_result = run_full_evaluation(report, ground_truth)
-        with open(run_dir / "evaluation_results.json", "w") as f:
-            json.dump(eval_result, f, indent=2)
+def _safe_model(model: Any) -> Any:
+    """Accept a StructuredLLM or wrap an already-instantiated BaseChatModel."""
+    if model is None:
+        return None
+    try:
+        from langchain_core.language_models.chat_models import BaseChatModel
+    except ImportError:
+        base_chat_model_type: type[Any] | None = None
     else:
-        with open(run_dir / "evaluation_results.json", "w") as f:
-            json.dump({"errors": ["ground_truth not found"], "passed": False}, f, indent=2)
-
-    return {"errors": [], "passed": True}
-
-
-def experiment_e03_statistical_profiling():
-    """E03 — Statistical profiling (repeat E02 with profiling enabled)."""
-    run_dir = Path("runs") / "e03-statistical-profiling"
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    result = compile_catalog(llm=None, sampling_enabled=False)
-    report = result["report"]
-
-    (run_dir / "structural.json").write_text(json.dumps(report, indent=2, default=str))
-
-    with open(run_dir / "evaluation_results.json", "w") as f:
-        json.dump({"profiling_enabled": True, "errors": []}, f, indent=2)
-
-    return {"errors": [], "passed": True}
+        base_chat_model_type = BaseChatModel
+    if base_chat_model_type is not None and isinstance(model, base_chat_model_type):
+        return LangChainStructuredLLM(model)
+    if callable(getattr(model, "generate", None)):
+        return model
+    try:
+        return LangChainStructuredLLM(model)
+    except ImportError as exc:
+        raise RuntimeError(
+            "Install the PoC live extra to use an instantiated LangChain model"
+        ) from exc
 
 
-def experiment_e04_approved_sampling():
-    """E04 — Approved sampling (repeat E02 with sampling enabled)."""
-    run_dir = Path("runs") / "e04-approved-sampling"
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    result = compile_catalog(llm=None, sampling_enabled=True)
-    report = result["report"]
-
-    (run_dir / "structural.json").write_text(json.dumps(report, indent=2, default=str))
-
-    with open(run_dir / "evaluation_results.json", "w") as f:
-        json.dump({"sampling_enabled": True, "errors": []}, f, indent=2)
-
-    return {"errors": [], "passed": True}
+def _is_deterministic_fake(model: Any) -> bool:
+    return getattr(model, "provider_name", None) == "fake" or str(
+        getattr(model, "model_name", "")
+    ).startswith("deterministic-fake")
 
 
-def experiment_e05_incremental_compilation():
-    """E05 — Incremental compilation using an already-published catalog."""
-    run_dir = Path("runs") / "e05-incremental-compilation"
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    # First publish a catalog
-    result1 = compile_catalog(llm=None, sampling_enabled=False)
-    report1 = result1["report"]
-
-    (run_dir / "first_run.json").write_text(json.dumps(report1, indent=2, default=str))
-
-    # Second unchanged sync — should avoid unnecessary provider calls
-    result2 = compile_catalog(llm=None, sampling_enabled=False)
-    report2 = result2["report"]
-
-    (run_dir / "second_run.json").write_text(json.dumps(report2, indent=2, default=str))
-
-    # Record whether outcomes are identical (incremental reuse)
-    errors = []
-    if report1.get("object_count") != report2.get("object_count"):
-        errors.append("object_count changed between runs — not incremental")
-    if report1.get("status") != report2.get("status"):
-        errors.append("status changed between runs — not incremental")
-
-    with open(run_dir / "evaluation_results.json", "w") as f:
-        json.dump({"errors": errors, "passed": len(errors) == 0}, f, indent=2)
-
-    return {"errors": errors, "passed": len(errors) == 0}
+def _model_evidence(model: Any) -> dict[str, Any] | None:
+    if model is None:
+        return None
+    return {
+        "provider": getattr(model, "provider_name", None),
+        "model": getattr(model, "model_name", type(model).__name__),
+        "prompt_version": getattr(model, "prompt_version", None),
+        "bridge_invocations": getattr(model, "request_count", None),
+        "stage_calls": getattr(model, "stage_calls", None),
+        "retries": getattr(model, "retry_count", None),
+        "usage": getattr(model, "usage_totals", None),
+        "reported_latency_seconds": getattr(model, "total_duration_seconds", None),
+        "transport_requests": "unknown unless the consumer adapter reports them",
+        "cost": "not estimated; provider pricing and actual usage may be unavailable",
+    }
 
 
-if __name__ == "__main__":
-    # Run E01 as smoke test
-    result = experiment_e01_deterministic_baseline()
-    print(f"E01 passed: {result['passed']}, errors: {result['errors']}")
+def _artifact_dir(experiment_id: str, root: Path | None = None) -> Path:
+    return (root or Path("runs")) / experiment_id
+
+
+def _dataset_digest() -> str:
+    digest = hashlib.sha256()
+    for name in ("schema.sql", "seed.sql"):
+        path = Path(__file__).resolve().parents[2] / "data" / name
+        if not path.is_file():
+            from importlib.resources import files
+
+            path = Path(str(files("sce_poc").joinpath("data", name)))
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _capture(
+    session: CatalogSession,
+    report: dict[str, Any],
+    experiment_id: str,
+    *,
+    model: Any = None,
+    root: Path | None = None,
+    profiling: bool = False,
+    sampling: bool = False,
+    elapsed_seconds: float | None = None,
+) -> dict[str, Any]:
+    out = _artifact_dir(experiment_id, root)
+    sql_actual = compute_ground_truth(session.connection)
+    structural = session.structural_snapshot()
+    semantic = session.semantic_catalog()
+    # E08: close the DuckDB connection before any runtime call.
+    runtime = session.runtime(close_database=True)
+    evaluation = run_full_evaluation(
+        sql_actual, structural, semantic, load_ground_truth(), report=report
+    )
+    try:
+        sce_version = version("semantic-context-engine")
+    except PackageNotFoundError:
+        sce_version = "unknown"
+    config = {
+        "experiment_id": experiment_id,
+        "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+        "sce_version": sce_version,
+        "sce_commit": "52bef8ad2e00f1730b0b6d13c812005252a6dc73",
+        "provider_model": model if isinstance(model, dict) else _model_evidence(model),
+        "dataset_revision": load_ground_truth().get("dataset_revision"),
+        "dataset_sha256": _dataset_digest(),
+        "sampling_enabled": sampling,
+        "profiling_enabled": profiling,
+        "sampling_policy": session.engine.config.sampling,
+        "profiling_policy": session.engine.config.profiling,
+        "elapsed_seconds": elapsed_seconds,
+        "cost": "unknown/not estimated"
+        if model is not None
+        else "not applicable (no model)",
+    }
+    _write(out / "experiment_config.json", config)
+    _write(out / "structural.json", structural)
+    _write(out / "semantic.json", semantic)
+    _write(out / "runtime_index.json", runtime.get("catalog_index"))
+    _write(out / "runtime_details.json", runtime.get("object_details"))
+    _write(out / "compilation_report.json", report)
+    _write(out / "evaluation_results.json", evaluation)
+    return {
+        "experiment_id": experiment_id,
+        "report": report,
+        "evaluation": evaluation,
+        "runtime": runtime,
+        "artifacts": str(out),
+    }
+
+
+def experiment_e01_deterministic_baseline(root: Path | None = None) -> dict[str, Any]:
+    session = CatalogSession.create(namespace="poc_e01")
+    started = time.perf_counter()
+    try:
+        report = session.sync(enrich=False, relations=True)
+        return _capture(
+            session,
+            report,
+            "e01-deterministic-baseline",
+            root=root,
+            elapsed_seconds=time.perf_counter() - started,
+        )
+    finally:
+        session.close()
+
+
+def run_live_demo(
+    llm: Any,
+    *,
+    enrichment_llm: Any = None,
+    relations_llm: Any = None,
+    sampling_enabled: bool = False,
+    live_authorized: bool = False,
+    namespace: str = "poc_byol",
+    root: Path | None = None,
+) -> dict[str, Any]:
+    """Run against caller-owned, pre-instantiated model(s); no factory or env routing."""
+    if llm is None and enrichment_llm is None:
+        raise ValueError(
+            "Pass an already-instantiated StructuredLLM or LangChain BaseChatModel"
+        )
+    selected_llm = _safe_model(llm)
+    selected_enrichment = _safe_model(enrichment_llm)
+    selected_relations = _safe_model(relations_llm)
+    selected_models = [
+        model
+        for model in (selected_llm, selected_enrichment, selected_relations)
+        if model
+    ]
+    if not live_authorized and any(
+        not _is_deterministic_fake(model) for model in selected_models
+    ):
+        raise PermissionError(
+            "live_authorized=True is required for a non-test model after separate maintainer approval"
+        )
+    session = CatalogSession.create(
+        namespace=namespace,
+        llm=selected_llm,
+        enrichment_llm=selected_enrichment,
+        relations_llm=selected_relations,
+        sampling_enabled=sampling_enabled,
+    )
+    started = time.perf_counter()
+    try:
+        report = session.sync(enrich=True, relations=True)
+        # If both layers share one adapter, record it once; otherwise retain
+        # separate route identities without claiming provider transport counts.
+        model_evidence = {
+            "shared": _model_evidence(selected_llm),
+            "enrichment": _model_evidence(selected_enrichment),
+            "relations": _model_evidence(selected_relations),
+        }
+        result = _capture(
+            session,
+            report,
+            "e02-metadata-only-live",
+            root=root,
+            model=model_evidence,
+            elapsed_seconds=time.perf_counter() - started,
+        )
+        result["live_provider_executed"] = True
+        return result
+    finally:
+        session.close()
+
+
+def experiment_e02_deterministic_fake(root: Path | None = None) -> dict[str, Any]:
+    """Offline BYOL control; this does not count as a real provider experiment."""
+    model = DeterministicFakeLLM()
+    session = CatalogSession.create(namespace="poc_e02_fake", llm=model)
+    started = time.perf_counter()
+    try:
+        report = session.sync(enrich=True, relations=True)
+        result = _capture(
+            session,
+            report,
+            "e02-deterministic-fake-control",
+            root=root,
+            model=model,
+            elapsed_seconds=time.perf_counter() - started,
+        )
+        result["live_provider_executed"] = False
+        result["model_calls"] = list(model.calls)
+        return result
+    finally:
+        session.close()
+
+
+def experiment_e03_statistical_profiling(root: Path | None = None) -> dict[str, Any]:
+    model = DeterministicFakeLLM()
+    session = CatalogSession.create(
+        namespace="poc_e03", llm=model, profiling_enabled=True
+    )
+    started = time.perf_counter()
+    try:
+        report = session.sync(enrich=True, relations=True)
+        result = _capture(
+            session,
+            report,
+            "e03-statistical-profiling",
+            root=root,
+            model=model,
+            profiling=True,
+            elapsed_seconds=time.perf_counter() - started,
+        )
+        result["profile_report"] = report.get("enrichment", {}).get("profiling")
+        result["semantic_improvement_claim"] = (
+            "not established by deterministic fake model"
+        )
+        return result
+    finally:
+        session.close()
+
+
+def experiment_e04_approved_sampling(root: Path | None = None) -> dict[str, Any]:
+    """Use only the allowlisted synthetic fixture values and a deterministic fake."""
+    model = DeterministicFakeLLM()
+    session = CatalogSession.create(
+        namespace="poc_e04", llm=model, sampling_enabled=True
+    )
+    started = time.perf_counter()
+    try:
+        report = session.sync(enrich=True, relations=True)
+        result = _capture(
+            session,
+            report,
+            "e04-approved-sampling",
+            root=root,
+            model=model,
+            sampling=True,
+            elapsed_seconds=time.perf_counter() - started,
+        )
+        enrichment = report.get("enrichment", {})
+        result["sampling_report"] = enrichment.get("sampling")
+        result["sampling_queries"] = enrichment.get("sampling_queries")
+        result["semantic_improvement_claim"] = (
+            "not established by deterministic fake model"
+        )
+        return result
+    finally:
+        session.close()
+
+
+def experiment_e05_incremental_compilation(root: Path | None = None) -> dict[str, Any]:
+    model = DeterministicFakeLLM()
+    session = CatalogSession.create(namespace="poc_e05", llm=model)
+    out = _artifact_dir("e05-incremental-compilation", root)
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        before_calls = len(model.calls)
+        first = session.sync(enrich=True, relations=True)
+        first_calls = len(model.calls) - before_calls
+        first_semantic = session.semantic_catalog()
+        first_calls_total = len(model.calls)
+        unchanged = session.sync(enrich=True, relations=True)
+        unchanged_calls = len(model.calls) - first_calls_total
+        unchanged_semantic = session.semantic_catalog()
+        session.connection.execute("ALTER TABLE sales ADD COLUMN return_reason VARCHAR")
+        changed = session.sync(enrich=True, relations=True)
+        changed_semantic = session.semantic_catalog()
+        changed_structural = session.structural_snapshot() or {}
+        preserved = all(
+            first_semantic.get("entities", {}).get(key)
+            == changed_semantic.get("entities", {}).get(key)
+            for key in (
+                "stores",
+                "monthly_targets",
+                "products",
+                "events",
+                "daily_inventory",
+            )
+        )
+        evidence = {
+            "initial_status": first.get("status"),
+            "unchanged_status": unchanged.get("status"),
+            "changed_status": changed.get("status"),
+            "initial_model_stage_calls": first_calls,
+            "unchanged_model_stage_calls": unchanged_calls,
+            "unchanged_active_version_equals_initial": (
+                first.get("version") == unchanged.get("version")
+                if "version" in first and "version" in unchanged
+                else unchanged.get("status") == "no_changes"
+            ),
+            "unchanged_semantic_catalog_identical": first_semantic
+            == unchanged_semantic,
+            "unaffected_semantic_entities_preserved": preserved,
+            "changed_sales_columns": sorted(
+                changed_structural.get("objects", {})
+                .get("sales", {})
+                .get("columns", {})
+            ),
+            "relationship_query_counts": {
+                "initial_aggregate_queries": first.get("relations", {}).get(
+                    "aggregate_queries", 0
+                ),
+                "unchanged_aggregate_queries": unchanged.get("relations", {}).get(
+                    "aggregate_queries", 0
+                ),
+                "changed_aggregate_queries": changed.get("relations", {}).get(
+                    "aggregate_queries", 0
+                ),
+            },
+        }
+        _write(out / "first_run.json", first)
+        _write(out / "unchanged_run.json", unchanged)
+        _write(out / "changed_run.json", changed)
+        _write(out / "incremental_evidence.json", evidence)
+        passed = (
+            unchanged.get("status") == "no_changes"
+            and unchanged_calls == 0
+            and preserved
+            and changed.get("status") in {"published", "no_changes"}
+        )
+        return {"passed": passed, "evidence": evidence, "artifacts": str(out)}
+    finally:
+        session.close()
+
+
+def prepare_wide_object(
+    column_count: int = 250, root: Path | None = None
+) -> dict[str, Any]:
+    if column_count < 250:
+        raise ValueError("The wide-object fixture requires at least 250 columns")
+    model = DeterministicFakeLLM(
+        responses={
+            "synthesis": {
+                "grain": ["field_000"],
+                "time_column": None,
+                "limitations": ["wide-object completeness control"],
+            }
+        }
+    )
+
+    def create_wide_table(connection: Any) -> None:
+        columns = [f'"field_{index:03d}" VARCHAR' for index in range(column_count)]
+        connection.execute(f"CREATE TABLE wide_table ({', '.join(columns)})")
+
+    session = CatalogSession.create(
+        namespace="poc_e07",
+        llm=model,
+        objects=[{"key": "wide_table", "fqn": "wide_table"}],
+        setup=create_wide_table,
+    )
+    try:
+        report = session.sync(enrich=True, relations=False)
+        snapshot = session.structural_snapshot() or {}
+        seen = len(snapshot.get("objects", {}).get("wide_table", {}).get("columns", {}))
+        semantic = session.semantic_catalog()
+        classified = len(
+            semantic.get("entities", {}).get("wide_table", {}).get("columns", [])
+        )
+        result = {
+            "expected_columns": column_count,
+            "structurally_discovered_columns": seen,
+            "classified_columns": classified,
+            "missing_columns": max(column_count - classified, 0),
+            "report_status": report.get("status"),
+            "fake_model_stage_calls": len(model.calls),
+            "provider_calls": 0,
+            "usage_tokens": None,
+            "latency_seconds": None,
+            "note": "deterministic fake-model completeness control; not live-model evidence",
+        }
+        out = _artifact_dir("e07-wide-object", root)
+        _write(out / "wide_object_result.json", result)
+        _write(out / "structural.json", snapshot)
+        _write(out / "semantic.json", semantic)
+        _write(out / "compilation_report.json", report)
+        result["artifacts"] = str(out)
+        return result
+    finally:
+        session.close()
+
+
+def compare_models(
+    models: list[tuple[str, Any]],
+    *,
+    live_authorized: bool = False,
+    root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Opt-in caller-controlled comparisons; each model gets isolated storage."""
+    results = []
+    for label, model in models:
+        namespace = (
+            f"poc_compare_{''.join(c for c in label.lower() if c.isalnum())[:20]}"
+        )
+        results.append(
+            run_live_demo(
+                model, namespace=namespace, root=root, live_authorized=live_authorized
+            )
+        )
+    return results

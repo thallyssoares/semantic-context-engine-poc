@@ -1,50 +1,12 @@
-namespace: poc_sampling
-source:
-  type: duckdb
-  database: :memory:
-objects:
-  - name: sales
-    columns:
-      - name: day
-        type: date
-      - name: store_id
-        type: integer
-      - name: product_id
-        type: integer
-      - name: channel
-        type: varchar
-      - name: revenue
-        type: decimal
-  - name: stores
-    columns:
-      - name: store_id
-        type: integer
-      - name: region
-        type: varchar
-  - name: monthly_targets
-    columns:
-      - name: month
-        type: date
-      - name: store_id
-        type: integer
-      - name: target
-        type: decimal
-  - name: events
-    columns:
-      - name: event_type
-        type: varchar
-      - name: payload
-        type: varchar
-
+profiling:
+  enabled: false
 sampling:
+  enabled: true
   mode: rows
   max_rows_per_object: 2
   max_values_per_column: 2
   max_payload_bytes: 2048
   max_value_bytes: 64
-  max_queries_per_run: 4
+  max_queries_per_run: 6
   allowed_columns:
-    sales: [channel, revenue]
-    stores: [region]
-    monthly_targets: [target]
-    events: [event_type]
+    products: [brand]

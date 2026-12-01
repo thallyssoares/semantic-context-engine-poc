@@ -1,41 +1,70 @@
-"""Test that the SCE PoC installs correctly and the package file location."""
+"""Installation and public-API checks for the external consumer package."""
 
-import sys
+from __future__ import annotations
+
+import json
+from importlib import metadata
 from pathlib import Path
 
 import semantic_context_engine
 
-
-def test_package_file_location():
-    """Verify SCE is imported from sys.prefix, not an editable install."""
-    file_path = Path(semantic_context_engine.__file__).resolve()
-    # Should be inside the site-packages or a fixed GitHub install path,
-    # NOT under a temp editable path.
-    prefixed = str(file_path).startswith(sys.prefix)
-    assert prefixed, f"SCE not inside sys.prefix: {file_path}"
-    # Should not be an editable install
-    is_editable = ".editable-" in str(file_path) or "easy-install" in str(file_path)
-    assert not is_editable, f"SCE appears to be an editable install: {file_path}"
+import sce_poc
 
 
-def test_basic_imports():
-    """Verify basic SCE types are importable without extra deps."""
-    from semantic_context_engine import SemanticConfig, MemoryStorage, Registry
+def test_sce_is_external_and_pinned_dependency() -> None:
+    package_path = Path(semantic_context_engine.__file__).resolve()
+    assert "semantic-context-engine-poc" not in str(package_path)
+    assert "site-packages" in str(package_path)
+    distribution = metadata.distribution("semantic-context-engine")
+    direct_url = distribution.read_text("direct_url.json")
+    assert direct_url is not None, (
+        "expected VCS provenance for the fixed SCE dependency"
+    )
+    provenance = json.loads(direct_url)
+    assert provenance["vcs_info"]["commit_id"] == (
+        "52bef8ad2e00f1730b0b6d13c812005252a6dc73"
+    )
+
+
+def test_poc_package_is_installed_non_editably() -> None:
+    package_path = Path(sce_poc.__file__).resolve()
+    assert "site-packages" in str(package_path)
+    assert "semantic-context-engine-poc/src" not in str(package_path)
+    assert sce_poc.__version__ == "0.1.0"
+
+
+def test_public_sce_imports_match_pinned_release() -> None:
+    from semantic_context_engine import (
+        DeterministicFakeLLM,
+        LangChainStructuredLLM,
+        MemoryStorage,
+        Registry,
+        SemanticEngine,
+        load_view,
+    )
+    from semantic_context_engine.config import SemanticConfig
     from semantic_context_engine.sources.duckdb import DuckDBSource
-    assert SemanticConfig is not None
-    assert MemoryStorage is not None
-    assert Registry is not None
-    assert DuckDBSource is not None
-    # LangChain bridge is optional; verify it when available
-    try:
-        from semantic_context_engine.integrations.langchain import LangChainStructuredLLM
-        assert LangChainStructuredLLM is not None
-    except ImportError:
-        # langchain_core not installed — not a failure for core SCE
-        pass
+
+    assert all(
+        (
+            SemanticConfig,
+            SemanticEngine,
+            MemoryStorage,
+            Registry,
+            load_view,
+            DuckDBSource,
+            DeterministicFakeLLM,
+            LangChainStructuredLLM,
+        )
+    )
 
 
-if __name__ == "__main__":
-    test_package_file_location()
-    test_basic_imports()
-    print("All installation tests passed.")
+def test_data_files_are_packaged_and_match_reviewable_source() -> None:
+    root = Path(__file__).resolve().parents[1]
+    project_data = Path(__file__).resolve().parents[1] / "src" / "sce_poc" / "data"
+    for name in ("schema.sql", "seed.sql", "ground_truth.yaml"):
+        project_file = root / "data" / name
+        installed_file = project_data / name
+        assert project_file.read_bytes() == installed_file.read_bytes()
+        assert project_file.stat().st_size > 0
+    assert (project_data / "config" / "sampling.yaml").is_file()

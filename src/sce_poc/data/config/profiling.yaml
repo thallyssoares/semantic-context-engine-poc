@@ -1,0 +1,12 @@
+profiling:
+  enabled: true
+  max_queries_per_run: 10
+  allowed_columns:
+    sales: [channel, revenue, orders]
+    stores: [region, district]
+    monthly_targets: [target]
+    events: [event_type, payload]
+    products: [department, category, subcategory]
+    daily_inventory: [on_hand]
+sampling:
+  enabled: false

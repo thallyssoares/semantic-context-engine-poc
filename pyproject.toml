@@ -6,12 +6,30 @@ build-backend = "setuptools.build_meta"
 name = "semantic-context-engine-poc"
 version = "0.1.0"
 description = "Independent PoC for Semantic Context Engine consumption"
+readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "semantic-context-engine[duckdb,langchain] @ git+https://github.com/thallyssoares/semantic-context-engine.git@52bef8ad2e00f1730b0b6d13c812005252a6dc73",
+    "duckdb>=1.1,<2",
+    "PyYAML>=6,<7",
+    "semantic-context-engine[duckdb] @ git+https://github.com/thallyssoares/semantic-context-engine.git@52bef8ad2e00f1730b0b6d13c812005252a6dc73",
 ]
 
 [project.optional-dependencies]
-langchain = ["langchain-core", "langchain-openrouter"]
+live = ["langchain-core>=0.3,<2", "langchain-openrouter>=0.3,<1"]
+test = ["pytest>=8,<9"]
 
-[project.metadata-dependencies]
+[project.scripts]
+sce-poc-e01 = "sce_poc.cli:e01"
+sce-poc-e03 = "sce_poc.cli:e03"
+sce-poc-e04 = "sce_poc.cli:e04"
+sce-poc-e05 = "sce_poc.cli:e05"
+sce-poc-e07 = "sce_poc.cli:e07"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+sce_poc = ["data/*.sql", "data/*.yaml", "data/config/*.yaml"]

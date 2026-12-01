@@ -1,74 +1,47 @@
-"""Catalog inspection for the SCE PoC.
+"""Read and inspect published SCE knowledge through the public runtime API."""
 
-Reads the published semantic catalog and makes it available for
-deterministic ground-truth checks.  No provider credentials, no secrets.
-"""
+from __future__ import annotations
 
-import json
-from pathlib import Path
+from typing import Any
 
-from semantic_context_engine import load_view, MemoryStorage, Registry
-from semantic_context_engine.integrations.langchain import LangChainStructuredLLM
+from semantic_context_engine import load_view
+
+from sce_poc.evaluation import evaluate_catalog, run_full_evaluation
 
 
-def load_runtime(namespace: str = "poc_live_demo") -> dict:
-    """Load the runtime catalog view using storage only.
+def load_runtime(storage: Any, namespace: str = "poc_demo") -> dict[str, Any]:
+    """Use the caller's existing storage after the source connection is closed."""
+    tool = load_view(storage, namespace).as_tool()
+    index = tool()
+    details = []
+    keys = [
+        item.get("chave")
+        for item in (index.get("data", []) if isinstance(index, dict) else [])
+    ]
+    for offset in range(0, len(keys), 3):
+        details.append(tool(objects=keys[offset : offset + 3]))
+    return {"catalog_index": index, "object_details": details}
 
-    Returns a dict with index, object details, column descriptions,
-    relationship guidance, formula and grain evidence.
-    """
-    storage = MemoryStorage()
-    registry = Registry(storage, namespace)
-    # The namespace is populated by compile_catalog; assume it exists.
-    view = load_view(storage, namespace).as_tool()(["sales"])
 
+def answer_catalog_questions(runtime: dict[str, Any]) -> dict[str, Any]:
+    """Return what the published runtime actually exposes; do not invent answers."""
+    index = runtime.get("catalog_index", {})
+    data = index.get("data", []) if isinstance(index, dict) else []
+    known = {item.get("chave") for item in data if isinstance(item, dict)}
     return {
-        "catalog_index": {k: v for k, v in view.items()},
-        "namespace": namespace,
+        "average_ticket": "No formula recommendation inferred from index alone; inspect sales detail.",
+        "daily_sales_to_monthly_targets": "Requires relationship guidance from the runtime details.",
+        "sales_grain": "Requires published grain evidence in the sales object detail.",
+        "regional_dimensions": "Inspect stores and sales details.",
+        "event_fanout": "Inspect validated event relationship guidance.",
+        "available_objects": sorted(key for key in known if isinstance(key, str)),
+        "source": "published SCE runtime catalog",
     }
 
 
-def evaluate_ground_truth(report: dict, ground_truth: dict) -> dict:
-    """Compare report-derived numbers against independent ground truth.
-
-    All values come from the public report dict; no prompts, no model
-    context leakage.  Only numerical checks.
-    """
-    errors = []
-
-    # Sales row count
-    actual_rows = report.get("object_count", 0)
-    expected = ground_truth.get("sales_row_count")
-    if actual_rows != expected:
-        errors.append(f"sales_row_count: actual={actual_rows}, expected={expected}")
-
-    # Revenue
-    tj = report.get("target_join_outcomes", {})
-    expected_revenue = ground_truth.get("revenue")
-    actual_revenue = tj.get("reference") if tj else None
-    if actual_revenue != expected_revenue:
-        errors.append(f"revenue: actual={actual_revenue}, expected={expected_revenue}")
-
-    # Orders (from target_join_outcomes naive_join)
-    naive = tj.get("naive_join") if tj else None
-    expected_orders = ground_truth.get("orders")
-    if naive != expected_orders:
-        errors.append(f"orders: actual={naive}, expected={expected_orders}")
-
-    # Monthly target total
-    expected_monthly = ground_truth.get("monthly_target_total")
-    # This would come from the report's aggregated targets; placeholder
-    # for now: just check if the report contains the info.
-
-    # Distinct combinations
-    expected_distinct_pairs = ground_truth.get("distinct_day_store_product_combinations")
-    # Would need separate query; placeholder.
-
-    return {"errors": errors, "ground_truth": ground_truth}
-
-
-if __name__ == "__main__":
-    # Quick smoke: load runtime and verify structure
-    runtime = load_runtime()
-    print(f"Runtime index keys: {list(runtime.get('catalog_index', {}).keys())}")
-    print("Inspection complete — no provider calls, no secrets.")
+__all__ = [
+    "answer_catalog_questions",
+    "evaluate_catalog",
+    "load_runtime",
+    "run_full_evaluation",
+]

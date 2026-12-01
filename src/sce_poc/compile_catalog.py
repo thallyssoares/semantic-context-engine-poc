@@ -1,95 +1,229 @@
-"""Catalog compilation for the SCE PoC.
+"""Compile an independent synthetic catalog through the installed SCE APIs."""
 
-Uses only the public SCE API; no editable installs, no PYTHONPATH hacks.
-All model ownership lives with the consumer; SCE never creates or selects a model.
-"""
+from __future__ import annotations
 
-import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from importlib.resources import files
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
-# Ensure we import the installed package, not a local copy.
-# The pip install in pyproject.toml pins a fixed GitHub SHA; no -e or editable.
-from semantic_context_engine import SemanticEngine, SemanticConfig, MemoryStorage, Registry
+import yaml
+from semantic_context_engine import MemoryStorage, Registry, SemanticEngine, load_view
+from semantic_context_engine.config import SemanticConfig
 from semantic_context_engine.sources.duckdb import DuckDBSource
-from semantic_context_engine.integrations.langchain import LangChainStructuredLLM
 
-import duckdb
+from sce_poc.database import OBJECTS, get_connection
 
 
-def compile_catalog(
-    db_path: str | None = None,
+def build_config(
+    namespace: str,
     *,
-    llm: LangChainStructuredLLM | None = None,
-    enrichment_llm: LangChainStructuredLLM | None = None,
-    relations_llm: LangChainStructuredLLM | None = None,
     sampling_enabled: bool = False,
-) -> dict:
-    """Run the SCE pipeline and return the report + runtime index.
-
-    The caller owns model instantiation.  SCE only receives an already-built
-    LangChain bridge (or a core StructuredLLM).  No provider factory lives here.
-    """
-    connection = duckdb.connect(db_path or ":memory:")
-    # Load seed data via the database module
-    from semantic_context_engine_poc.src.sce_poc.database import get_relation_names, _load_seed_data
-    _load_seed_data(connection)
-
-    # SCE requires objects as a list of {"key": "...", "fqn": "..."} dicts,
-    # not plain strings.
-    objects = get_relation_names()
-    namespace = "poc_live_demo"
-
-    config = SemanticConfig(
+    profiling_enabled: bool = False,
+    objects: list[dict[str, str]] | None = None,
+) -> SemanticConfig:
+    """Build bounded policies in the configuration shape accepted by SCE."""
+    policy_name = (
+        "sampling.yaml"
+        if sampling_enabled
+        else "profiling.yaml"
+        if profiling_enabled
+        else "metadata_only.yaml"
+    )
+    checkout_policy = Path(__file__).resolve().parents[2] / "config" / policy_name
+    policy_path = (
+        checkout_policy
+        if checkout_policy.is_file()
+        else Path(str(files("sce_poc").joinpath("data", "config", policy_name)))
+    )
+    policies = yaml.safe_load(policy_path.read_text(encoding="utf-8")) or {}
+    sampling_policy = dict(policies.get("sampling", {}))
+    profiling_policy = dict(policies.get("profiling", {}))
+    sampling_policy["enabled"] = sampling_enabled
+    profiling_policy["enabled"] = profiling_enabled
+    return SemanticConfig(
         {
             "namespace": namespace,
-            "source": {"type": "duckdb", "database": db_path or ":memory:"},
-            "objects": objects,
+            "source": {"type": "duckdb"},
+            "objects": objects or [dict(item) for item in OBJECTS],
             "storage": {"uri": "memory://"},
             "relations": {
-                "max_pairs_per_run": 20,
-                "query_budget_per_pair": 4,
+                "max_pairs_per_run": 32,
+                "query_budget_per_pair": 2,
                 "min_match_rate": 0.2,
             },
             "enrichment": {
                 "query_budget_per_object": 2,
-                "formula_query_budget_per_object": 4,
+                "formula_query_budget_per_object": 2,
+                "hierarchy_query_budget_per_object": 2,
                 "discriminator_query_budget_per_object": 1,
-                "hierarchy_query_budget_per_object": 6,
+                "sampling": sampling_policy,
+                "profiling": profiling_policy,
             },
         }
     )
 
-    registry = Registry(MemoryStorage(), namespace)
-    source = DuckDBSource(connection, objects)
-    engine = SemanticEngine(
-        config,
-        registry=registry,
-        source=source,
+
+@dataclass
+class CatalogSession:
+    """Own one consumer connection and one storage namespace across syncs."""
+
+    namespace: str
+    connection: Any
+    storage: Any
+    registry: Registry
+    engine: SemanticEngine
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        namespace: str | None = None,
+        database: str = ":memory:",
+        llm: Any = None,
+        enrichment_llm: Any = None,
+        relations_llm: Any = None,
+        sampling_enabled: bool = False,
+        profiling_enabled: bool = False,
+        objects: list[dict[str, str]] | None = None,
+        setup: Callable[[Any], None] | None = None,
+    ) -> CatalogSession:
+        selected_namespace = namespace or f"poc_{uuid4().hex[:12]}"
+        connection = get_connection(database)
+        if setup is not None:
+            setup(connection)
+        selected_objects = objects or [dict(item) for item in OBJECTS]
+        storage = MemoryStorage()
+        registry = Registry(storage, selected_namespace)
+        config = build_config(
+            selected_namespace,
+            sampling_enabled=sampling_enabled,
+            profiling_enabled=profiling_enabled,
+            objects=selected_objects,
+        )
+        source = DuckDBSource(connection, selected_objects)
+        engine = SemanticEngine(
+            config,
+            registry=registry,
+            source=source,
+            llm=llm,
+            enrichment_llm=enrichment_llm,
+            relations_llm=relations_llm,
+        )
+        return cls(selected_namespace, connection, storage, registry, engine)
+
+    def sync(
+        self,
+        *,
+        enrich: bool = False,
+        relations: bool = True,
+        recompile: bool = False,
+    ) -> dict[str, Any]:
+        return self.engine.sync(
+            publish=True,
+            enrich=enrich,
+            relations=relations,
+            recompile=recompile,
+        )
+
+    def runtime(self, *, close_database: bool = False) -> dict[str, Any]:
+        """Read published knowledge using storage only, optionally after DB close."""
+        if close_database:
+            self.connection.close()
+        view = load_view(self.storage, self.namespace)
+        tool = view.as_tool()
+        index = tool()
+        details: list[dict[str, Any]] = []
+        keys = [item["key"] for item in OBJECTS]
+        for offset in range(0, len(keys), 3):
+            details.append(tool(objects=keys[offset : offset + 3]))
+        return {"catalog_index": index, "object_details": details}
+
+    def structural_snapshot(self) -> dict[str, Any] | None:
+        snapshot = self.registry.load_active()
+        if snapshot is None:
+            return None
+        return {
+            "version": snapshot.version,
+            "published_at": snapshot.published_at,
+            "discovered_order": list(snapshot.discovered_order),
+            "objects": {
+                key: {
+                    "key": obj.key,
+                    "fqn": obj.fqn,
+                    "object_type": obj.object_type,
+                    "description": obj.description,
+                    "hint": obj.hint,
+                    "table_comment": obj.table_comment,
+                    "columns": {
+                        name: {
+                            "name": col.name,
+                            "data_type": col.data_type,
+                            "nullable": col.nullable,
+                            "comment": col.comment,
+                        }
+                        for name, col in obj.columns.items()
+                    },
+                    "ddl_canonical": obj.ddl_canonical,
+                    "ddl_error": obj.ddl_error,
+                    "dependencies": sorted(obj.dependencies),
+                    "variant_keys": [
+                        {
+                            field: getattr(item, field)
+                            for field in (
+                                "column",
+                                "discriminator",
+                                "key",
+                                "value_type",
+                                "rows",
+                                "present",
+                                "status",
+                            )
+                        }
+                        for item in obj.variant_keys
+                    ],
+                    "declared_constraints": obj.declared_constraints,
+                    "fingerprint": obj.fingerprint,
+                    "discovered_at": obj.discovered_at,
+                }
+                for key, obj in snapshot.objects.items()
+            },
+        }
+
+    def semantic_catalog(self) -> dict[str, Any]:
+        active = self.registry.read_active_pointer()
+        return self.registry.load_semantic(active["version"]) if active else {}
+
+    def close(self) -> None:
+        self.connection.close()
+
+
+def compile_catalog(
+    *,
+    llm: Any = None,
+    enrichment_llm: Any = None,
+    relations_llm: Any = None,
+    sampling_enabled: bool = False,
+    profiling_enabled: bool = False,
+    namespace: str | None = None,
+) -> dict[str, Any]:
+    """Convenience compile; returns session so runtime uses the same storage."""
+    session = CatalogSession.create(
+        namespace=namespace,
         llm=llm,
         enrichment_llm=enrichment_llm,
         relations_llm=relations_llm,
-        sample_transform=None,
+        sampling_enabled=sampling_enabled,
+        profiling_enabled=profiling_enabled,
     )
-
-    report = engine.sync(publish=True, enrich=True, relations=True)
-
-    # Runtime index using storage only (no connection needed)
-    from semantic_context_engine import load_view
-    runtime = load_view(registry.storage, namespace).as_tool()(["sales"])
-
-    connection.close()
-
+    report = session.sync(enrich=llm is not None or enrichment_llm is not None)
     return {
         "report": report,
-        "runtime_index": runtime,
-        "namespace": namespace,
+        "runtime_index": session.runtime(),
+        "structural": session.structural_snapshot(),
+        "semantic": session.semantic_catalog(),
+        "namespace": session.namespace,
+        "session": session,
     }
-
-
-if __name__ == "__main__":
-    # Deterministic baseline: no LLM (core StructuredLLM path)
-    result = compile_catalog(sampling_enabled=False)
-    report = result["report"]
-    print(f"Publication status: {report.get('status')}")
-    print(f"Object count: {report.get('object_count')}")
-    print(f"Revenue: {report.get('target_join_outcomes', {}).get('reference')}")

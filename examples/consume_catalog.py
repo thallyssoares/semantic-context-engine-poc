@@ -1,59 +1,54 @@
-#!/usr/bin/env python3
-"""Consume the compiled SCE catalog for analytical questions.
+"""Inspect exported runtime artifacts and run independent deterministic checks."""
 
-Uses only the public runtime interface; no provider, no live warehouse
-connection.  Answers reference SQL independently and compares results.
-"""
+from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
-from sce_poc.inspect_catalog import load_runtime, run_full_evaluation
-from sce_poc.evaluation import load_ground_truth
+from sce_poc.database import compute_ground_truth, get_connection
+from sce_poc.evaluation import evaluate_catalog, load_ground_truth
+from sce_poc.inspect_catalog import answer_catalog_questions
 
 
-def main():
-    print("=== SCE PoC: Consume Catalog ===")
-
-    # Load the runtime catalog that was published by compile_catalog
-    runtime = load_runtime()
-
-    # Basic queries against the runtime index
-    catalog = runtime.get("catalog_index", {})
-    print(f"Catalog index contains {len(catalog)} entries")
-
-    # Example: which columns represent the grain of sales?
-    sales_info = catalog.get("sales", {})
-    print(f"Sales columns: {list(sales_info.keys()) if isinstance(sales_info, dict) else sales_info}")
-
-    # Example: which dimensions can investigate regional performance?
-    stores_info = catalog.get("stores", {})
-    print(f"Stores info: {stores_info}")
-
-    # Example: which event relationships risk multiplying rows?
-    events_info = catalog.get("events", {})
-    print(f"Events info: {events_info}")
-
-    # Independent SQL reference (safe, no SCE rewrite claimed)
-    print("\n--- Reference SQL (independent) ---")
-    print("SELECT COUNT(*) FROM sales;")
-    print("SELECT store_id, COUNT(*) AS orders FROM sales GROUP BY store_id;")
-    print("SELECT month, SUM(target) AS total_target FROM monthly_targets GROUP BY month;")
-
-    # Evaluation against ground truth
-    ground_truth = load_ground_truth()
-    report_path = Path("runs") / "e02-metadata-only-live" / "structural.json"
-    if report_path.exists():
-        import yaml
-        report = json.loads(report_path.read_text())
-        evaluation = run_full_evaluation(report, Path("data/ground_truth.yaml"))
-        print(f"\nEvaluation: passed={evaluation['passed']}, errors={evaluation['total_errors']}")
-        for e in evaluation["errors"]:
-            print(f"  - {e}")
-    else:
-        print("\nNo structural.json found — run E02 first.")
-
-    print("\nConsumption complete.  No provider connection required.")
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "artifact_dir",
+        type=Path,
+        nargs="?",
+        default=Path("runs/e01-deterministic-baseline"),
+    )
+    args = parser.parse_args()
+    artifact_dir = args.artifact_dir
+    structural = json.loads((artifact_dir / "structural.json").read_text())
+    semantic = json.loads((artifact_dir / "semantic.json").read_text())
+    runtime = {
+        "catalog_index": json.loads((artifact_dir / "runtime_index.json").read_text()),
+        "object_details": json.loads(
+            (artifact_dir / "runtime_details.json").read_text()
+        ),
+    }
+    connection = get_connection()
+    try:
+        sql_results = compute_ground_truth(connection)
+    finally:
+        connection.close()
+    print(
+        json.dumps(
+            {
+                "catalog_questions": answer_catalog_questions(runtime),
+                "catalog_evaluation": evaluate_catalog(
+                    structural, semantic, load_ground_truth()
+                ),
+                "independent_sql_results": {
+                    key: str(value) for key, value in sql_results.items()
+                },
+            },
+            indent=2,
+            default=str,
+        )
+    )
 
 
 if __name__ == "__main__":

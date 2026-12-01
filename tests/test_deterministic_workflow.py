@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from semantic_context_engine import DeterministicFakeLLM
+
+from sce_poc.compile_catalog import build_config
+from sce_poc.database import compute_ground_truth, get_connection
+from sce_poc.evaluation import evaluate_catalog, load_ground_truth
+from sce_poc.experiments import (
+    experiment_e01_deterministic_baseline,
+    experiment_e02_deterministic_fake,
+    experiment_e03_statistical_profiling,
+    experiment_e04_approved_sampling,
+    experiment_e05_incremental_compilation,
+    prepare_wide_object,
+    run_live_demo,
+)
+
+
+def test_synthetic_reference_values_are_reproduced_by_sql() -> None:
+    connection = get_connection()
+    try:
+        actual = compute_ground_truth(connection)
+    finally:
+        connection.close()
+    expected = load_ground_truth()
+    assert actual["sales_row_count"] == expected["sales_row_count"] == 4
+    assert actual["distinct_day_store_product_combinations"] == 3
+    assert actual["distinct_day_store_product_channel_combinations"] == 4
+    assert actual["revenue"] == Decimal(400)
+    assert actual["orders"] == 12
+    assert abs(actual["correct_average_ticket"] - Decimal(400) / Decimal(12)) < Decimal(
+        "1e-12"
+    )
+    assert actual["incorrect_mean_of_ticket_values"] == Decimal(40)
+    assert actual["monthly_target_total"] == Decimal(400)
+    assert actual["incorrect_naive_joined_target_total"] == Decimal(700)
+    assert actual["correct_preaggregated_joined_target_total"] == Decimal(400)
+    assert actual["gross_revenue_coverage_web"] == "2/2"
+    assert actual["gross_revenue_coverage_store"] == "0/2"
+    assert actual["daily_inventory_grain_rows"] == 4
+
+
+def test_e01_publishes_and_runtime_works_after_source_close(tmp_path: Path) -> None:
+    result = experiment_e01_deterministic_baseline(tmp_path)
+    report = result["report"]
+    assert report["status"] == "published"
+    assert set(report["added"]) == {
+        "sales",
+        "stores",
+        "monthly_targets",
+        "events",
+        "products",
+        "daily_inventory",
+    }
+    assert report["relations"]["aggregate_queries"] > 0
+    assert result["runtime"]["catalog_index"]["status"] == "fresh"
+    index = result["runtime"]["catalog_index"]["data"]
+    assert {item["chave"] for item in index} == {
+        "sales",
+        "stores",
+        "monthly_targets",
+        "events",
+        "products",
+        "daily_inventory",
+    }
+    assert len(result["runtime"]["object_details"]) == 2
+    assert result["evaluation"]["sql_ground_truth"]["status"] == "pass"
+    relationship_checks = result["evaluation"]["catalog_evaluation"]["checks"]
+    assert (
+        relationship_checks["relationship_keys_direction_coverage_and_fanout"]["status"]
+        == "pass"
+    )
+    unsafe = relationship_checks["unsafe_aggregation_recommendations"]
+    assert unsafe["status"] == "pass"
+    assert unsafe["known_unsafe_candidates"][0]["target_fanout"] == 2.0
+    assert (tmp_path / "e01-deterministic-baseline" / "semantic.json").exists()
+
+
+def test_fake_model_is_consumer_injected_and_proposals_are_not_verified(
+    tmp_path: Path,
+) -> None:
+    result = experiment_e02_deterministic_fake(tmp_path)
+    assert result["live_provider_executed"] is False
+    assert result["report"]["status"] == "published"
+    assert result["model_calls"]
+    assert (
+        result["evaluation"]["catalog_evaluation"]["model_proposals_are_verified"]
+        is False
+    )
+    checks = result["evaluation"]["catalog_evaluation"]["checks"]
+    assert checks["column_roles"]["status"] == "fail"
+    assert (
+        checks["column_roles"]["differences"]["sales.average_ticket"]["actual"]
+        == "additive_measure"
+    )
+    assert checks["hierarchy_validity"]["status"] == "fail"
+
+
+def test_run_live_requires_an_injected_model_and_accepts_layer_models(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError, match="already-instantiated"):
+        run_live_demo(None, root=tmp_path)
+    enrichment = DeterministicFakeLLM()
+    relations = DeterministicFakeLLM()
+    result = run_live_demo(
+        None,
+        enrichment_llm=enrichment,
+        relations_llm=relations,
+        namespace="poc_test_byol_separate",
+        root=tmp_path,
+    )
+    assert result["report"]["status"] == "published"
+    assert enrichment.calls
+    assert relations.calls
+
+
+def test_non_test_models_require_explicit_live_authorization(tmp_path: Path) -> None:
+    class ConsumerModel:
+        provider_name = "consumer-provider"
+        model_name = "consumer-model"
+
+        def generate(self, stage, context, schema, *, timeout_seconds):
+            raise AssertionError("authorization check must run before model invocation")
+
+    with pytest.raises(PermissionError, match="live_authorized=True"):
+        run_live_demo(ConsumerModel(), root=tmp_path)
+
+
+def test_profiling_and_sampling_are_wired_to_sce_policies(tmp_path: Path) -> None:
+    profiling = build_config("test_profile", profiling_enabled=True)
+    sampling = build_config("test_sample", sampling_enabled=True)
+    assert profiling.profiling["enabled"] is True
+    assert profiling.sampling["enabled"] is False
+    assert sampling.sampling["enabled"] is True
+    assert sampling.profiling["enabled"] is False
+    assert sampling.sampling["max_queries_per_run"] == 6
+    assert sampling.sampling["allowed_columns"] == {"products": ["brand"]}
+
+    profile_result = experiment_e03_statistical_profiling(tmp_path)
+    sample_result = experiment_e04_approved_sampling(tmp_path)
+    assert profile_result["report"]["status"] == "published"
+    assert profile_result["report"]["enrichment"].get("profiling_queries", 0) > 0
+    assert profile_result["semantic_improvement_claim"].startswith("not established")
+    assert sample_result["report"]["status"] == "published"
+    assert sample_result["sampling_queries"] > 0
+    assert any(
+        item.get("status") == "sampled" and item.get("queries", 0) > 0
+        for item in sample_result["sampling_report"].values()
+    )
+    assert sample_result["semantic_improvement_claim"].startswith("not established")
+    assert sample_result["sampling_report"]
+    semantic_text = (tmp_path / "e04-approved-sampling" / "semantic.json").read_text()
+    assert "plainware" not in semantic_text
+
+
+def test_incremental_reuses_unchanged_storage_and_invalidates_changed_sales(
+    tmp_path: Path,
+) -> None:
+    result = experiment_e05_incremental_compilation(tmp_path)
+    evidence = result["evidence"]
+    assert result["passed"] is True
+    assert evidence["initial_status"] == "published"
+    assert evidence["unchanged_status"] == "no_changes"
+    assert evidence["unchanged_model_stage_calls"] == 0
+    assert evidence["changed_status"] == "published"
+    assert evidence["unaffected_semantic_entities_preserved"] is True
+    assert evidence["changed_sales_columns"]
+    assert evidence["relationship_query_counts"]["initial_aggregate_queries"] > 0
+    assert evidence["relationship_query_counts"]["unchanged_aggregate_queries"] == 0
+    assert evidence["relationship_query_counts"]["changed_aggregate_queries"] > 0
+
+
+def test_wide_object_is_classified_by_fake_without_provider_calls(
+    tmp_path: Path,
+) -> None:
+    result = prepare_wide_object(250, tmp_path)
+    assert result["expected_columns"] == 250
+    assert result["structurally_discovered_columns"] == 250
+    assert result["classified_columns"] == 250
+    assert result["missing_columns"] == 0
+    assert result["fake_model_stage_calls"] > 0
+    assert result["provider_calls"] == 0
+    assert result["usage_tokens"] is None
+    assert (tmp_path / "e07-wide-object" / "semantic.json").exists()
+
+
+def test_evaluator_reports_semantic_gaps_instead_of_failing_open() -> None:
+    result = evaluate_catalog(None, None)
+    assert result["checks"]["object_and_column_coverage"]["status"] == "unsupported"
+    assert result["human_review_required"]
+    assert result["model_proposals_are_verified"] is False
+
+
+def test_ground_truth_is_not_injected_into_model_config() -> None:
+    config = build_config("test_no_truth")
+    serialized = repr(config.__dict__)
+    truth = load_ground_truth()
+    assert truth["revenue"] == 400
+    assert "ground_truth" not in serialized
+    assert "400" not in serialized
+
+
+def test_wide_fixture_rejects_smaller_than_required_width() -> None:
+    with pytest.raises(ValueError, match="at least 250"):
+        prepare_wide_object(249)

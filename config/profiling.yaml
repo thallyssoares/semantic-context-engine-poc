@@ -1,50 +1,12 @@
-namespace: poc_profiling
-source:
-  type: duckdb
-  database: :memory:
-objects:
-  - name: sales
-    columns:
-      - name: day
-        type: date
-      - name: store_id
-        type: integer
-      - name: product_id
-        type: integer
-      - name: channel
-        type: varchar
-      - name: revenue
-        type: decimal
-  - name: stores
-    columns:
-      - name: store_id
-        type: integer
-      - name: region
-        type: varchar
-  - name: monthly_targets
-    columns:
-      - name: month
-        type: date
-      - name: store_id
-        type: integer
-      - name: target
-        type: decimal
-  - name: events
-    columns:
-      - name: event_type
-        type: varchar
-      - name: payload
-        type: varchar
-
 profiling:
-  mode: aggregate
-  max_rows_per_object: 100
-  max_values_per_column: 10
-  max_payload_bytes: 4096
-  max_value_bytes: 256
+  enabled: true
   max_queries_per_run: 10
   allowed_columns:
-    sales: [day, store_id, product_id, channel, revenue]
-    stores: [store_id, region]
-    monthly_targets: [month, store_id, target]
+    sales: [channel, revenue, orders]
+    stores: [region, district]
+    monthly_targets: [target]
     events: [event_type, payload]
+    products: [department, category, subcategory]
+    daily_inventory: [on_hand]
+sampling:
+  enabled: false

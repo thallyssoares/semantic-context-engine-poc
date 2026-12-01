@@ -1,0 +1,52 @@
+# Independent expected values. This file is never provided to model context.
+dataset_revision: canonical-retail-2026-03-v2
+sales_row_count: 4
+distinct_day_store_product_combinations: 3
+distinct_day_store_product_channel_combinations: 4
+revenue: 400
+orders: 12
+correct_average_ticket: 33.333333333333333333
+incorrect_mean_of_ticket_values: 40
+monthly_target_total: 400
+incorrect_naive_joined_target_total: 700
+correct_preaggregated_joined_target_total: 400
+gross_revenue_coverage_web: "2/2"
+gross_revenue_coverage_store: "0/2"
+daily_inventory_grain_rows: 4
+object_columns:
+  sales: [day, store_id, product_id, channel, revenue, revenue_gross, orders, average_ticket]
+  stores: [store_id, region, district]
+  monthly_targets: [month, store_id, target]
+  events: [event_id, event_type, occurred_at, payload]
+  products: [product_id, department, category, subcategory, brand]
+  daily_inventory: [day, store_id, product_id, on_hand, snapshot_at]
+expected_grains:
+  sales: [day, store_id, product_id, channel]
+  daily_inventory: [day, store_id, product_id]
+  monthly_targets: [month, store_id]
+expected_time_columns:
+  sales: day
+  monthly_targets: month
+  daily_inventory: day
+  events: occurred_at
+expected_column_roles:
+  sales:
+    day: date
+    store_id: id
+    product_id: id
+    channel: dimension
+    revenue: additive_measure
+    revenue_gross: additive_measure
+    orders: additive_measure
+    average_ticket: non_additive_measure
+  daily_inventory:
+    on_hand: non_additive_measure
+expected_hierarchies:
+  products: [[department, category, subcategory]]
+expected_safe_relationships:
+  - [sales, stores, [store_id], [store_id], join]
+  - [sales, products, [product_id], [product_id], join]
+  - [sales, monthly_targets, [store_id, day], [store_id, month], temporal]
+  - [sales, daily_inventory, [store_id, product_id, day], [store_id, product_id, day], temporal]
+expected_unsafe_relationships:
+  - [sales, monthly_targets, [store_id], [store_id], join]
