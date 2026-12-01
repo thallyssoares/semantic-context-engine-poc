@@ -34,9 +34,48 @@ result = run_live_demo(model, sampling_enabled=False, live_authorized=True)
 print(result["report"]["status"])
 ```
 
-This PoC has **not** selected a provider/model or made a live request. No provider credentials are included. `run_live_demo` rejects non-test models unless the caller explicitly passes `live_authorized=True`; only do so after maintainer approval for the selected provider/model, request limit and budget. A consumer must set transport limits deliberately and report provider, exact model, usage and latency available from its adapter. SCE bridge invocation counts do not prove underlying transport request counts when provider retries or routing are hidden. Costs remain unknown unless provider and usage data support a documented estimate. Do not run broad model comparisons or E07 against a paid provider without separate approval.
+This PoC has **not** selected a provider/model for execution or made a live request. No provider credentials are included. `run_live_demo` rejects non-test models unless the caller explicitly passes `live_authorized=True`; only do so after maintainer approval for the selected provider/model, request limit and budget. A consumer must report provider, exact model, usage and latency available from its adapter. SCE bridge invocation counts do not prove underlying transport requests when a model retries or routes internally.
 
-For the fixed six-object E02 fixture, `run_live_demo` also enforces a shared ceiling of 50 SCE adapter invocations: six objects × four possible enrichment stages × two SCE attempts, plus one relationship stage × two attempts. The artifact records this budget and actual adapter invocations. It is not a transport-request, token, latency, or spend cap: the caller's model may retry or route internally. A live caller must configure its client-level `max_retries`, output-token limit, provider allowlist/fallback policy, timeout, and an external key spend limit before setting `live_authorized=True`.
+For a first, metadata-only E02, the proposed reviewable configuration is OpenRouter `openai/gpt-4.1-nano` with ChatOpenRouter, `max_tokens=512`, `max_retries=0`, `timeout=30_000` ms, and provider routing pinned to Azure with fallbacks disabled and `zdr=True`. The current model page lists Azure as the standard endpoint at $0.10/M input and $0.40/M output tokens and advertises structured output; these facts can change. If the Azure endpoint cannot satisfy the ZDR/provider/structured-output filters, the request should fail rather than route elsewhere. This is a proposed config, not an assertion that the provider is ZDR eligible or that a live request succeeded.
+
+```python
+import os
+
+from langchain_openrouter import ChatOpenRouter
+from openrouter import OpenRouter
+from sce_poc.experiments import run_live_demo
+
+api_key = os.environ["OPENROUTER_API_KEY"]
+transport = OpenRouter(
+    api_key=api_key,
+    retry_config=None,
+    timeout_ms=30_000,
+)
+model = ChatOpenRouter(
+    model="openai/gpt-4.1-nano",
+    api_key=api_key,
+    client=transport,
+    temperature=0,
+    max_tokens=512,
+    max_retries=0,
+    timeout=30_000,
+    openrouter_provider={
+        "order": ["Azure"],
+        "allow_fallbacks": False,
+        "require_parameters": True,
+        "zdr": True,
+    },
+)
+result = run_live_demo(model, sampling_enabled=False, live_authorized=True)
+```
+
+The E02 wrapper also enforces at most 50 SCE adapter invocations, rejects serialized stage/context/schema input over 65,536 UTF-8 bytes before delegation, accepts at most 16,384 serialized output bytes after each model returns, passes no more than a 30-second timeout to the adapter, and stops further adapter calls after the first adapter error. It checks a 300-second model-run wall budget between calls. The explicit `OpenRouter(retry_config=None)` client is important: in the installed OpenRouter SDK, leaving retry configuration unset selects its SDK 5xx backoff default, and `ChatOpenRouter(max_retries=0)` does not pass an explicit no-retry setting. The proposed injected SDK client disables that retry policy, and the request's provider fallback is disabled. Output-byte rejection is post-response and cannot cap provider-generated tokens. These local guards cannot cancel a stuck in-flight client call or make an arbitrary injected model honor timeout, `max_tokens`, retries, provider routing, logging/privacy settings, or spend controls. The concrete OpenRouter client configuration limits retries/fallbacks as configured, but no library-level spend ceiling exists.
+
+An indicative, deliberately conservative calculation uses all 50 calls, assumes no more than 66,560 billed input tokens per call (65,536 payload bytes plus 1,024 token-equivalent prompt/envelope allowance), and 512 output tokens per call at the listed standard rates: about **$0.35** before discounts or other fees. UTF-8 bytes are not tokens, the extra allowance is an assumption, and the tokenization/charge is not capped by this estimate; it is not a defensible hard maximum. If a live run is later authorized, a dedicated short-lived key with a $1 limit is a reasonable headroom guard, not a guarantee: OpenRouter documents that an in-flight request may finish above a key limit. No live call, secret, or provider response is part of the current validation.
+
+Primary references checked 2026-12-01: [OpenRouter model/pricing page](https://openrouter.ai/openai/gpt-4.1-nano), [ChatOpenRouter reference](https://reference.langchain.com/python/langchain-openrouter/chat_models/ChatOpenRouter), [provider routing controls](https://learn.openrouter.ai/courses/control-routing/provider-selection), and [API-key limit behavior](https://learn.openrouter.ai/courses/first-request/create-an-api-key).
+
+Sampling and profiling remain disabled for the proposed E02 run, so no fixture rows are sampled or sent. The input/output byte counters and adapter errors are recorded as counts and sanitized status only; prompts, raw provider responses, credential values and exception messages are not emitted as diagnostics. The accepted semantic artifact and compilation report can contain normalized model-generated descriptions/proposals, so keep local `runs/` artifacts private and inspect them before sharing. Metadata requests disclose the synthetic fixture's schema and generated semantic proposals to the selected provider. Do not substitute non-synthetic or private metadata without a separate privacy review.
 
 ## Dataset and evaluation
 

@@ -26,6 +26,10 @@ from sce_poc.evaluation import load_ground_truth, run_full_evaluation
 # stage, and one relationship stage. The app-owned budget is a second guard
 # against a future SCE change increasing that documented bound silently.
 SCE_MAX_ATTEMPTS_PER_STAGE = 2
+LIVE_MAX_INPUT_PAYLOAD_BYTES = 64 * 1024
+LIVE_MAX_OUTPUT_PAYLOAD_BYTES = 16 * 1024
+LIVE_MAX_MODEL_TIMEOUT_SECONDS = 30.0
+LIVE_MAX_MODEL_RUN_SECONDS = 300.0
 LIVE_MAX_ADAPTER_INVOCATIONS = (
     len(OBJECTS) * 4 * SCE_MAX_ATTEMPTS_PER_STAGE + 1 * SCE_MAX_ATTEMPTS_PER_STAGE
 )
@@ -35,13 +39,51 @@ class _RunInvocationBudget:
     def __init__(self, maximum: int) -> None:
         self.maximum = maximum
         self.used = 0
+        self.started_at = time.monotonic()
+        self.input_bytes = 0
+        self.max_input_bytes = 0
+        self.rejected_oversize = 0
+        self.rejected_oversize_output = 0
+        self.aborted = False
 
-    def charge(self) -> None:
+    def charge(self, stage: str, context: Any, schema: Any) -> int:
+        if self.aborted:
+            raise ProviderPermanentError(
+                "PoC model run stopped after an earlier adapter failure"
+            )
+        if time.monotonic() - self.started_at >= LIVE_MAX_MODEL_RUN_SECONDS:
+            self.abort()
+            raise ProviderPermanentError("PoC model run wall-time budget exhausted")
+        try:
+            schema_factory = getattr(schema, "model_json_schema", None)
+            if callable(schema_factory):
+                schema = schema_factory()
+            payload_bytes = _serialized_json_size(
+                {"stage": stage, "context": context, "schema": schema},
+                stop_after=LIVE_MAX_INPUT_PAYLOAD_BYTES,
+            )
+        except Exception:  # noqa: BLE001 - malformed inputs must fail closed without echoing details.
+            self.aborted = True
+            raise ProviderPermanentError(
+                "PoC model input could not be serialized within its safety budget"
+            ) from None
+        if payload_bytes > LIVE_MAX_INPUT_PAYLOAD_BYTES:
+            self.rejected_oversize += 1
+            self.aborted = True
+            raise ProviderPermanentError(
+                "PoC model input exceeds the 65536-byte safety limit"
+            )
         if self.used >= self.maximum:
             raise ProviderPermanentError(
                 "PoC structured-model invocation budget exhausted"
             )
         self.used += 1
+        self.input_bytes += payload_bytes
+        self.max_input_bytes = max(self.max_input_bytes, payload_bytes)
+        return payload_bytes
+
+    def abort(self) -> None:
+        self.aborted = True
 
     def evidence(self) -> dict[str, Any]:
         return {
@@ -50,7 +92,19 @@ class _RunInvocationBudget:
             "remaining_sce_adapter_invocations": self.maximum - self.used,
             "object_count": len(OBJECTS),
             "max_sce_attempts_per_stage": SCE_MAX_ATTEMPTS_PER_STAGE,
-            "transport_requests": "not bounded or observed by this adapter counter",
+            "max_input_payload_bytes_per_invocation": LIVE_MAX_INPUT_PAYLOAD_BYTES,
+            "max_accepted_output_payload_bytes_per_invocation": LIVE_MAX_OUTPUT_PAYLOAD_BYTES,
+            "max_timeout_passed_to_adapter_seconds": LIVE_MAX_MODEL_TIMEOUT_SECONDS,
+            "max_model_run_wall_seconds": LIVE_MAX_MODEL_RUN_SECONDS,
+            "elapsed_model_run_wall_seconds": round(
+                time.monotonic() - self.started_at, 3
+            ),
+            "used_input_payload_bytes": self.input_bytes,
+            "max_observed_input_payload_bytes": self.max_input_bytes,
+            "rejected_oversize_payloads": self.rejected_oversize,
+            "rejected_oversize_outputs": self.rejected_oversize_output,
+            "aborted_after_adapter_error": self.aborted,
+            "transport_requests": "bounded only if the injected model honors its client limits",
         }
 
 
@@ -65,10 +119,49 @@ class _BudgetedStructuredLLM:
         return getattr(self._adapter, name)
 
     def generate(self, stage, context, schema, *, timeout_seconds):
-        self._budget.charge()
-        return self._adapter.generate(
-            stage, context, schema, timeout_seconds=timeout_seconds
-        )
+        self._budget.charge(stage, context, schema)
+        try:
+            bounded_timeout = min(
+                float(timeout_seconds), LIVE_MAX_MODEL_TIMEOUT_SECONDS
+            )
+        except (TypeError, ValueError):
+            self._budget.abort()
+            raise ProviderPermanentError("PoC model timeout was invalid") from None
+        if bounded_timeout <= 0:
+            self._budget.abort()
+            raise ProviderPermanentError("PoC model timeout must be positive")
+        try:
+            response = self._adapter.generate(
+                stage, context, schema, timeout_seconds=bounded_timeout
+            )
+        except ProviderPermanentError:
+            self._budget.abort()
+            raise ProviderPermanentError(
+                "PoC model invocation failed; remaining model calls are stopped"
+            ) from None
+        except Exception:  # noqa: BLE001 - sanitize every adapter failure and fail closed.
+            # Fail closed for this run: SCE may continue processing other
+            # objects, but this wrapper will not issue any more model calls.
+            self._budget.abort()
+            raise ProviderPermanentError(
+                "PoC model invocation failed; remaining model calls are stopped"
+            ) from None
+        try:
+            response_bytes = _serialized_json_size(
+                response, stop_after=LIVE_MAX_OUTPUT_PAYLOAD_BYTES
+            )
+        except Exception:  # noqa: BLE001 - do not expose model-return serialization errors.
+            self._budget.abort()
+            raise ProviderPermanentError(
+                "PoC model output could not be serialized within its safety budget"
+            ) from None
+        if response_bytes > LIVE_MAX_OUTPUT_PAYLOAD_BYTES:
+            self._budget.rejected_oversize_output += 1
+            self._budget.abort()
+            raise ProviderPermanentError(
+                "PoC model output exceeds the 16384-byte acceptance limit"
+            )
+        return response
 
 
 def _json_default(value: Any) -> Any:
@@ -77,6 +170,21 @@ def _json_default(value: Any) -> Any:
     if hasattr(value, "isoformat"):
         return value.isoformat()
     return str(value)
+
+
+def _serialized_json_size(value: Any, *, stop_after: int | None = None) -> int:
+    encoder = json.JSONEncoder(
+        ensure_ascii=False,
+        sort_keys=True,
+        default=_json_default,
+        separators=(",", ":"),
+    )
+    total = 0
+    for chunk in encoder.iterencode(value):
+        total += len(chunk.encode("utf-8"))
+        if stop_after is not None and total > stop_after:
+            return total
+    return total
 
 
 def _write(path: Path, value: Any) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -10,7 +11,7 @@ langchain_core = pytest.importorskip("langchain_core")
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
-from pydantic import PrivateAttr
+from pydantic import BaseModel, PrivateAttr
 
 from sce_poc.experiments import run_live_demo
 
@@ -125,3 +126,68 @@ def test_base_chat_model_bridge_runs_end_to_end_without_transport(tmp_path) -> N
         route["transport_requests"]
         == "unknown unless the consumer adapter reports them"
     )
+
+
+def test_chat_openrouter_e02_limits_construct_and_bind_offline() -> None:
+    openrouter = pytest.importorskip("langchain_openrouter")
+    openrouter_sdk = pytest.importorskip("openrouter")
+
+    class SmokeOutput(BaseModel):
+        ok: bool
+
+    with openrouter_sdk.OpenRouter(
+        api_key="offline-test-placeholder",
+        retry_config=None,
+        timeout_ms=30_000,
+    ) as configured_client:
+        assert configured_client.sdk_configuration.retry_config is None
+        assert configured_client.sdk_configuration.timeout_ms == 30_000
+
+    sdk_client = Mock(name="mock-openrouter-sdk-client")
+    with patch("openrouter.OpenRouter", return_value=sdk_client) as client_factory:
+        injected_client = openrouter_sdk.OpenRouter(
+            api_key="offline-test-placeholder",
+            retry_config=None,
+            timeout_ms=30_000,
+        )
+        model = openrouter.ChatOpenRouter(
+            model="openai/gpt-4.1-nano",
+            api_key="offline-test-placeholder",
+            client=injected_client,
+            temperature=0,
+            max_tokens=512,
+            max_retries=0,
+            timeout=30_000,
+            openrouter_provider={
+                "order": ["Azure"],
+                "allow_fallbacks": False,
+                "require_parameters": True,
+                "zdr": True,
+            },
+        )
+    client_factory.assert_called_once()
+    assert client_factory.call_args.kwargs == {
+        "api_key": "offline-test-placeholder",
+        "retry_config": None,
+        "timeout_ms": 30_000,
+    }
+    assert model.client is injected_client
+    assert model.model_name == "openai/gpt-4.1-nano"
+    assert model.temperature == 0
+    assert model.max_tokens == 512
+    assert model.max_retries == 0
+    assert model.request_timeout == 30_000
+    assert model.openrouter_provider == {
+        "order": ["Azure"],
+        "allow_fallbacks": False,
+        "require_parameters": True,
+        "zdr": True,
+    }
+    request_params = model._default_params
+    assert request_params["max_tokens"] == 512
+    assert request_params["provider"] == model.openrouter_provider
+    structured = model.with_structured_output(
+        SmokeOutput, method="json_schema", include_raw=True
+    )
+    assert callable(structured.invoke)
+    assert sdk_client.mock_calls == []

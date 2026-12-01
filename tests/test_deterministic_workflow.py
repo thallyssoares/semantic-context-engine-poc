@@ -7,6 +7,10 @@ from pathlib import Path
 
 import pytest
 from semantic_context_engine import DeterministicFakeLLM
+from semantic_context_engine.errors import (
+    ProviderPermanentError,
+    ProviderTransientError,
+)
 
 from sce_poc.compile_catalog import build_config
 from sce_poc.database import compute_ground_truth, get_connection
@@ -17,6 +21,12 @@ from sce_poc.evaluation import (
 )
 from sce_poc.experiments import (
     LIVE_MAX_ADAPTER_INVOCATIONS,
+    LIVE_MAX_INPUT_PAYLOAD_BYTES,
+    LIVE_MAX_MODEL_RUN_SECONDS,
+    LIVE_MAX_MODEL_TIMEOUT_SECONDS,
+    LIVE_MAX_OUTPUT_PAYLOAD_BYTES,
+    _BudgetedStructuredLLM,
+    _RunInvocationBudget,
     compare_models,
     experiment_e01_deterministic_baseline,
     experiment_e02_deterministic_fake,
@@ -183,12 +193,142 @@ def test_live_demo_enforces_shared_adapter_invocation_budget(tmp_path: Path) -> 
         "remaining_sce_adapter_invocations": 0,
         "object_count": 6,
         "max_sce_attempts_per_stage": 2,
-        "transport_requests": "not bounded or observed by this adapter counter",
+        "max_input_payload_bytes_per_invocation": LIVE_MAX_INPUT_PAYLOAD_BYTES,
+        "max_accepted_output_payload_bytes_per_invocation": LIVE_MAX_OUTPUT_PAYLOAD_BYTES,
+        "max_timeout_passed_to_adapter_seconds": LIVE_MAX_MODEL_TIMEOUT_SECONDS,
+        "max_model_run_wall_seconds": LIVE_MAX_MODEL_RUN_SECONDS,
+        "elapsed_model_run_wall_seconds": result["request_budget"][
+            "elapsed_model_run_wall_seconds"
+        ],
+        "used_input_payload_bytes": result["request_budget"][
+            "used_input_payload_bytes"
+        ],
+        "max_observed_input_payload_bytes": result["request_budget"][
+            "max_observed_input_payload_bytes"
+        ],
+        "rejected_oversize_payloads": 0,
+        "rejected_oversize_outputs": 0,
+        "aborted_after_adapter_error": False,
+        "transport_requests": "bounded only if the injected model honors its client limits",
     }
     config = json.loads(
         (tmp_path / "e02-metadata-only-live" / "experiment_config.json").read_text()
     )
     assert config["request_budget"]["max_sce_adapter_invocations"] == 1
+
+
+def test_model_input_payload_limit_accepts_exact_boundary_and_rejects_over() -> None:
+    class Recorder:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, stage, context, schema, *, timeout_seconds):
+            self.calls += 1
+            return {"ok": True}
+
+    def size_for(text):
+        return len(
+            json.dumps(
+                {"stage": "s", "context": {"x": text}, "schema": {}},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+
+    exact_text = "x" * (LIVE_MAX_INPUT_PAYLOAD_BYTES - size_for(""))
+    assert size_for(exact_text) == LIVE_MAX_INPUT_PAYLOAD_BYTES
+    accepted_adapter = Recorder()
+    accepted_budget = _RunInvocationBudget(1)
+    accepted = _BudgetedStructuredLLM(accepted_adapter, accepted_budget)
+    assert accepted.generate("s", {"x": exact_text}, {}, timeout_seconds=30) == {
+        "ok": True
+    }
+    assert accepted_adapter.calls == 1
+    assert (
+        accepted_budget.evidence()["used_input_payload_bytes"]
+        == LIVE_MAX_INPUT_PAYLOAD_BYTES
+    )
+
+    rejected_adapter = Recorder()
+    rejected_budget = _RunInvocationBudget(1)
+    rejected = _BudgetedStructuredLLM(rejected_adapter, rejected_budget)
+    with pytest.raises(ProviderPermanentError, match="65536-byte"):
+        rejected.generate("s", {"x": exact_text + "x"}, {}, timeout_seconds=30)
+    assert rejected_adapter.calls == 0
+    assert rejected_budget.evidence()["used_sce_adapter_invocations"] == 0
+    assert rejected_budget.evidence()["rejected_oversize_payloads"] == 1
+
+
+def test_output_acceptance_limit_and_timeout_are_enforced_locally() -> None:
+    class Recorder:
+        def __init__(self, response):
+            self.calls = 0
+            self.timeout = None
+            self.response = response
+
+        def generate(self, stage, context, schema, *, timeout_seconds):
+            self.calls += 1
+            self.timeout = timeout_seconds
+            return self.response
+
+    model = Recorder({"ok": True})
+    budget = _RunInvocationBudget(2)
+    wrapper = _BudgetedStructuredLLM(model, budget)
+    assert wrapper.generate("s", {}, {}, timeout_seconds=90) == {"ok": True}
+    assert model.timeout == LIVE_MAX_MODEL_TIMEOUT_SECONDS
+
+    oversized_model = Recorder({"text": "x" * LIVE_MAX_OUTPUT_PAYLOAD_BYTES})
+    oversized_budget = _RunInvocationBudget(2)
+    oversized_wrapper = _BudgetedStructuredLLM(oversized_model, oversized_budget)
+    with pytest.raises(ProviderPermanentError, match="16384-byte"):
+        oversized_wrapper.generate("s", {}, {}, timeout_seconds=30)
+    with pytest.raises(ProviderPermanentError, match="earlier adapter failure"):
+        oversized_wrapper.generate("s", {}, {}, timeout_seconds=30)
+    assert oversized_model.calls == 1
+    assert oversized_budget.evidence()["rejected_oversize_outputs"] == 1
+
+    expired_model = Recorder({"ok": True})
+    expired_budget = _RunInvocationBudget(1)
+    expired_budget.started_at -= 301
+    expired_wrapper = _BudgetedStructuredLLM(expired_model, expired_budget)
+    with pytest.raises(ProviderPermanentError, match="wall-time budget"):
+        expired_wrapper.generate("s", {}, {}, timeout_seconds=30)
+    assert expired_model.calls == 0
+
+
+@pytest.mark.parametrize("error_type", [ProviderTransientError, ProviderPermanentError])
+def test_live_adapter_failure_stops_future_calls_and_redacts_exception(
+    tmp_path: Path, error_type: type[Exception]
+) -> None:
+    marker = "PRIVATE_PROVIDER_RESPONSE_SENTINEL"
+
+    class FailingModel:
+        provider_name = "synthetic-test"
+        model_name = "synthetic-failure"
+
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, stage, context, schema, *, timeout_seconds):
+            self.calls += 1
+            raise error_type(marker)
+
+    model = FailingModel()
+    result = run_live_demo(
+        model,
+        live_authorized=True,
+        namespace="poc_test_fail_closed_model",
+        root=tmp_path,
+    )
+    assert model.calls == 1
+    assert result["request_budget"]["aborted_after_adapter_error"] is True
+    assert result["request_budget"]["used_sce_adapter_invocations"] == 1
+    artifact_text = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (tmp_path / "e02-metadata-only-live").glob("*.json")
+    )
+    assert marker not in artifact_text
 
 
 @pytest.mark.parametrize("value", [True, 0, -1, LIVE_MAX_ADAPTER_INVOCATIONS + 1, 1.5])
