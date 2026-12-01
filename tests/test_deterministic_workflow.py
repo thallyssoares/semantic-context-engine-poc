@@ -213,6 +213,7 @@ def test_live_demo_enforces_shared_adapter_invocation_budget(tmp_path: Path) -> 
         "rejected_oversize_payloads": 0,
         "rejected_oversize_outputs": 0,
         "aborted_after_adapter_error": False,
+        "safe_adapter_failures": [],
         "transport_requests": "bounded only if the injected model honors its client limits",
     }
     config = json.loads(

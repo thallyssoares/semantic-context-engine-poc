@@ -32,6 +32,14 @@ LIVE_MAX_MODEL_TIMEOUT_SECONDS = 30.0
 LIVE_MAX_MODEL_RUN_SECONDS = 300.0
 E02_OPENROUTER_MODEL_ID = "particle-ai/particle-1:free"
 E02_FREE_REQUEST_INTERVAL_SECONDS = 3.1
+_SAFE_ERROR_CATEGORIES = {
+    "http_4xx",
+    "http_5xx",
+    "http_other",
+    "rate_limited",
+    "transport_or_model_error",
+}
+_SAFE_STAGES = {"taxonomy", "families", "synthesis", "grain_correction", "relations"}
 LIVE_MAX_ADAPTER_INVOCATIONS = (
     len(OBJECTS) * 4 * SCE_MAX_ATTEMPTS_PER_STAGE + 1 * SCE_MAX_ATTEMPTS_PER_STAGE
 )
@@ -53,6 +61,7 @@ class _RunInvocationBudget:
         self.rejected_oversize = 0
         self.rejected_oversize_output = 0
         self.aborted = False
+        self.safe_adapter_failures: list[dict[str, Any]] = []
 
     def charge(self, stage: str, context: Any, schema: Any) -> int:
         if self.aborted:
@@ -103,6 +112,39 @@ class _RunInvocationBudget:
     def abort(self) -> None:
         self.aborted = True
 
+    def record_safe_failure(
+        self,
+        stage: str,
+        ordinal: int,
+        duration_seconds: float,
+        diagnostic: Any,
+    ) -> None:
+        """Record fixed categories and numeric metadata, never exception text."""
+        safe_stage = (
+            stage if type(stage) is str and stage in _SAFE_STAGES else "unknown_stage"
+        )
+        category = "transport_or_model_error"
+        status = None
+        if isinstance(diagnostic, dict):
+            candidate_category = diagnostic.get("category")
+            if (
+                type(candidate_category) is str
+                and candidate_category in _SAFE_ERROR_CATEGORIES
+            ):
+                category = candidate_category
+            candidate_status = diagnostic.get("http_status")
+            if type(candidate_status) is int and 100 <= candidate_status <= 599:
+                status = candidate_status
+        failure: dict[str, Any] = {
+            "stage": safe_stage,
+            "adapter_invocation_ordinal": ordinal,
+            "category": category,
+            "adapter_duration_seconds": round(max(0.0, duration_seconds), 3),
+        }
+        if status is not None:
+            failure["http_status"] = status
+        self.safe_adapter_failures.append(failure)
+
     def evidence(self) -> dict[str, Any]:
         return {
             "max_sce_adapter_invocations": self.maximum,
@@ -125,6 +167,7 @@ class _RunInvocationBudget:
             "rejected_oversize_payloads": self.rejected_oversize,
             "rejected_oversize_outputs": self.rejected_oversize_output,
             "aborted_after_adapter_error": self.aborted,
+            "safe_adapter_failures": list(self.safe_adapter_failures),
             "transport_requests": "bounded only if the injected model honors its client limits",
         }
 
@@ -151,12 +194,14 @@ class _BudgetedStructuredLLM:
         if bounded_timeout <= 0:
             self._budget.abort()
             raise ProviderPermanentError("PoC model timeout must be positive")
+        call_started = time.monotonic()
         try:
             response = self._adapter.generate(
                 stage, context, schema, timeout_seconds=bounded_timeout
             )
         except ProviderPermanentError:
             self._budget.abort()
+            self._record_safe_failure(stage, call_started)
             raise ProviderPermanentError(
                 "PoC model invocation failed; remaining model calls are stopped"
             ) from None
@@ -164,6 +209,7 @@ class _BudgetedStructuredLLM:
             # Fail closed for this run: SCE may continue processing other
             # objects, but this wrapper will not issue any more model calls.
             self._budget.abort()
+            self._record_safe_failure(stage, call_started)
             raise ProviderPermanentError(
                 "PoC model invocation failed; remaining model calls are stopped"
             ) from None
@@ -183,6 +229,26 @@ class _BudgetedStructuredLLM:
                 "PoC model output exceeds the 16384-byte acceptance limit"
             )
         return response
+
+    def _record_safe_failure(self, stage: str, started_at: float) -> None:
+        diagnostic = None
+        try:
+            source = getattr(self._adapter, "_poc_safe_diagnostic_source", None)
+            candidate = getattr(source, "_poc_last_safe_failure", None)
+            if isinstance(candidate, dict):
+                # Copy only fixed-shape scalar fields; never stringify the
+                # exception, response, or any provider-controlled value.
+                diagnostic = {
+                    key: candidate.get(key) for key in ("category", "http_status")
+                }
+        except Exception:  # noqa: BLE001 - diagnostics must never mask the provider error.
+            diagnostic = None
+        self._budget.record_safe_failure(
+            stage,
+            self._budget.used,
+            time.monotonic() - started_at,
+            diagnostic,
+        )
 
 
 def _json_default(value: Any) -> Any:
@@ -226,11 +292,15 @@ def _safe_model(model: Any) -> Any:
     else:
         base_chat_model_type = BaseChatModel
     if base_chat_model_type is not None and isinstance(model, base_chat_model_type):
-        return LangChainStructuredLLM(model)
+        adapter = LangChainStructuredLLM(model)
+        adapter._poc_safe_diagnostic_source = model
+        return adapter
     if callable(getattr(model, "generate", None)):
         return model
     try:
-        return LangChainStructuredLLM(model)
+        adapter = LangChainStructuredLLM(model)
+        adapter._poc_safe_diagnostic_source = model
+        return adapter
     except ImportError as exc:
         raise RuntimeError(
             "Install the PoC live extra to use an instantiated LangChain model"
@@ -250,9 +320,13 @@ def build_e02_openrouter_model(api_key: str) -> Any:
         raise RuntimeError(
             "Install the PoC live extra to build the E02 OpenRouter model"
         ) from exc
+    from langchain_core.runnables import RunnableLambda
+    from pydantic import PrivateAttr, SecretStr
 
     class _StrictE02ChatOpenRouter(ChatOpenRouter):
         """Keep the SCE bridge's default structured call on strict JSON Schema."""
+
+        _poc_last_safe_failure: dict[str, Any] | None = PrivateAttr(default=None)
 
         def with_structured_output(
             self,
@@ -265,13 +339,44 @@ def build_e02_openrouter_model(api_key: str) -> Any:
         ):
             if method != "json_schema" or strict is False:
                 raise ValueError("E02 requires strict JSON Schema structured output")
-            return super().with_structured_output(
+            self._poc_last_safe_failure = None
+            runnable = super().with_structured_output(
                 schema,
                 method="json_schema",
                 include_raw=include_raw,
                 strict=True,
                 **kwargs,
             )
+
+            def invoke_with_safe_diagnostic(input, config=None):
+                try:
+                    if config is None:
+                        return runnable.invoke(input)
+                    return runnable.invoke(input, config=config)
+                except Exception as exc:
+                    try:
+                        status = getattr(exc, "status_code", None)
+                    except Exception:  # noqa: BLE001 - omit exotic error properties.
+                        status = None
+                    if type(status) is not int or not 100 <= status <= 599:
+                        status = None
+                    if status == 429:
+                        category = "rate_limited"
+                    elif status is not None and 400 <= status <= 499:
+                        category = "http_4xx"
+                    elif status is not None and 500 <= status <= 599:
+                        category = "http_5xx"
+                    elif status is not None:
+                        category = "http_other"
+                    else:
+                        category = "transport_or_model_error"
+                    self._poc_last_safe_failure = {
+                        "category": category,
+                        "http_status": status,
+                    }
+                    raise
+
+            return RunnableLambda(invoke_with_safe_diagnostic)
 
     transport = OpenRouter(
         api_key=api_key,
@@ -280,7 +385,7 @@ def build_e02_openrouter_model(api_key: str) -> Any:
     )
     return _StrictE02ChatOpenRouter(
         model=E02_OPENROUTER_MODEL_ID,
-        api_key=api_key,
+        api_key=SecretStr(api_key),
         client=transport,
         temperature=0,
         max_tokens=512,

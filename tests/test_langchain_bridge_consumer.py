@@ -190,3 +190,103 @@ def test_e02_factory_rejects_empty_key_without_environment_lookup() -> None:
 
     with pytest.raises(ValueError, match="non-empty OpenRouter key"):
         build_e02_openrouter_model("")
+
+
+@pytest.mark.parametrize(
+    ("status", "category"),
+    [
+        (401, "http_4xx"),
+        (429, "rate_limited"),
+        (503, "http_5xx"),
+        (None, "transport_or_model_error"),
+        ("429", "transport_or_model_error"),
+        (True, "transport_or_model_error"),
+    ],
+)
+def test_e02_live_failure_diagnostics_are_allowlisted_and_redacted(
+    tmp_path, status: object, category: str
+) -> None:
+    import langchain_openrouter
+
+    marker = "SYNTHETIC_SECRET_ERROR_BODY_SENTINEL"
+
+    class SyntheticProviderError(Exception):
+        def __init__(self) -> None:
+            super().__init__(marker)
+            self.status_code = status
+            self.body = {"message": marker, "api_key": marker}
+            self.headers = {"authorization": marker}
+            self.code = marker
+
+    def fail(_input):
+        raise SyntheticProviderError()
+
+    with patch("openrouter.OpenRouter", return_value=Mock()):
+        model = build_e02_openrouter_model("offline-placeholder")
+    with patch.object(
+        langchain_openrouter.ChatOpenRouter,
+        "with_structured_output",
+        autospec=True,
+        return_value=RunnableLambda(fail),
+    ):
+        result = run_live_demo(
+            model,
+            namespace=f"poc_offline_diag_{status}",
+            live_authorized=True,
+            root=tmp_path,
+        )
+
+    failures = result["request_budget"]["safe_adapter_failures"]
+    expected = {
+        "stage": "taxonomy",
+        "adapter_invocation_ordinal": 1,
+        "category": category,
+        "adapter_duration_seconds": failures[0]["adapter_duration_seconds"],
+    }
+    if type(status) is int:
+        expected["http_status"] = status
+    assert failures == [expected]
+    assert isinstance(failures[0]["adapter_duration_seconds"], float)
+    assert result["request_budget"]["aborted_after_adapter_error"] is True
+    assert result["request_budget"]["used_sce_adapter_invocations"] == 1
+    artifact_text = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (tmp_path / "e02-metadata-only-live").glob("*.json")
+    )
+    assert marker not in artifact_text
+
+
+def test_e02_schema_parse_failure_is_generic_and_redacted(tmp_path) -> None:
+    import langchain_openrouter
+
+    marker = "SYNTHETIC_SCHEMA_RESPONSE_SENTINEL"
+    malformed = {
+        "parsed": None,
+        "raw": AIMessage(content=marker),
+        "parsing_error": ValueError(marker),
+    }
+    with patch("openrouter.OpenRouter", return_value=Mock()):
+        model = build_e02_openrouter_model("offline-placeholder")
+    with patch.object(
+        langchain_openrouter.ChatOpenRouter,
+        "with_structured_output",
+        autospec=True,
+        return_value=RunnableLambda(lambda _input: malformed),
+    ):
+        result = run_live_demo(
+            model,
+            namespace="poc_offline_diag_schema",
+            live_authorized=True,
+            root=tmp_path,
+        )
+
+    failure = result["request_budget"]["safe_adapter_failures"][0]
+    assert failure["stage"] == "taxonomy"
+    assert failure["adapter_invocation_ordinal"] == 1
+    assert failure["category"] == "transport_or_model_error"
+    assert "http_status" not in failure
+    artifact_text = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in (tmp_path / "e02-metadata-only-live").glob("*.json")
+    )
+    assert marker not in artifact_text
