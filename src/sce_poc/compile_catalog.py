@@ -5,7 +5,6 @@ All model ownership lives with the consumer; SCE never creates or selects a mode
 """
 
 import sys
-import os
 from pathlib import Path
 
 # Ensure we import the installed package, not a local copy.
@@ -35,6 +34,8 @@ def compile_catalog(
     from semantic_context_engine_poc.src.sce_poc.database import get_relation_names, _load_seed_data
     _load_seed_data(connection)
 
+    # SCE requires objects as a list of {"key": "...", "fqn": "..."} dicts,
+    # not plain strings.
     objects = get_relation_names()
     namespace = "poc_live_demo"
 

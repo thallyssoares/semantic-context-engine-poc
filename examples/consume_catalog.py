@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 
 from sce_poc.inspect_catalog import load_runtime, run_full_evaluation
-fromsce_poc.evaluation import load_ground_truth
+from sce_poc.evaluation import load_ground_truth
 
 
 def main():

@@ -14,11 +14,10 @@ import json
 from pathlib import Path
 from datetime import datetime
 
-from semantic_context_engine_poc.src.sce_poc.database import get_connection, get_relation_names
-from semantic_context_engine_poc.src.sce_poc.compile_catalog import compile_catalog
-from semantic_context_engine_poc.src.sce_poc.inspect_catalog import load_runtime, evaluate_ground_truth
-from semantic_context_engine import SemanticEngine, SemanticConfig, MemoryStorage, Registry, load_view
-from semantic_context_engine.sources.duckdb import DuckDBSource
+from sce_poc.database import get_connection, get_relation_names
+from sce_poc.compile_catalog import compile_catalog
+from sce_poc.inspect_catalog import load_runtime, run_full_evaluation
+from sce_poc.evaluation import load_ground_truth
 
 
 def experiment_e01_deterministic_baseline():
@@ -58,19 +57,15 @@ def experiment_e01_deterministic_baseline():
 def experiment_e02_metadata_only_live():
     """E02 — Metadata-only live compilation.
 
-    Uses a real consumer-instantiated LangChain model (no provider
+    Uses a real consumer-instantiated model (protocol-only, no provider
     credentials inside SCE).  Disables sampling and optional profiling.
     Inspects the actual model-generated semantic artifact.
     """
     run_dir = Path("runs") / "e02-metadata-only-live"
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    # Consumer-owned model; no env vars, no factory inside SCE.
-    # We use a minimal fake that implements the StructuredLLM protocol
-    # (has .generate) so SCE can call it via the core pathway.
-    from semantic_context_engine.integrations.langchain import LangChainStructuredLLM
-
-    # Minimal protocol-only model (no langchain_core dependency)
+    # Consumer-owned protocol model; implements .generate so SCE can call it
+    # via the core StructuredLLM pathway.  No langchain_core dependency.
     class _ProtocolModel:
         model_name = "poc-protocol-model"
         prompt_version = "sce-semantic-v1"
@@ -85,7 +80,7 @@ def experiment_e02_metadata_only_live():
                 "synonyms": [],
             }
 
-    model = LangChainStructuredLLM(_ProtocolModel())
+    model = _ProtocolModel()
 
     result = compile_catalog(
         llm=model,
@@ -108,7 +103,7 @@ def experiment_e02_metadata_only_live():
     if ground_truth_path.exists():
         import yaml
         ground_truth = yaml.safe_load(ground_truth_path.read_text())
-        eval_result = evaluate_ground_truth(report, ground_truth)
+        eval_result = run_full_evaluation(report, ground_truth)
         with open(run_dir / "evaluation_results.json", "w") as f:
             json.dump(eval_result, f, indent=2)
     else:
@@ -123,12 +118,7 @@ def experiment_e03_statistical_profiling():
     run_dir = Path("runs") / "e03-statistical-profiling"
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    from semantic_context_engine_poc.config.profiling import yaml as profiling_config
-
-    result = compile_catalog(
-        llm=None,
-        sampling_enabled=False,
-    )
+    result = compile_catalog(llm=None, sampling_enabled=False)
     report = result["report"]
 
     (run_dir / "structural.json").write_text(json.dumps(report, indent=2, default=str))
@@ -144,10 +134,7 @@ def experiment_e04_approved_sampling():
     run_dir = Path("runs") / "e04-approved-sampling"
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    result = compile_catalog(
-        llm=None,
-        sampling_enabled=True,
-    )
+    result = compile_catalog(llm=None, sampling_enabled=True)
     report = result["report"]
 
     (run_dir / "structural.json").write_text(json.dumps(report, indent=2, default=str))

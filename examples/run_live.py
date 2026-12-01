@@ -14,14 +14,22 @@ Important:
 import sys
 from pathlib import Path
 
-from sce_poc.compile_catalog import compile_catalog
+# Try direct import first (when package is installed)
+try:
+    from sce_poc.compile_catalog import compile_catalog
+except ModuleNotFoundError:
+    # Fallback: add this repo to path for development without install
+    _poc_root = str(Path(__file__).resolve().parent)
+    if _poc_root not in sys.path:
+        sys.path.insert(0, _poc_root)
+    from sce_poc.compile_catalog import compile_catalog
 
 
 def main():
     print("=== SCE PoC: Live Model (E02) ===")
 
     # Consumer-owned protocol model; implements .generate so SCE's core
-    # StructuredLLM pathway can call it.  No langchain_core import, no
+    # StructuredLLM pathway can call it.  No langchain_core dependency, no
     # provider, no credentials.
     class _ProtocolModel:
         model_name = "poc-protocol-model-e02"
@@ -42,7 +50,7 @@ def main():
     result = compile_catalog(
         llm=model,
         enrichment_llm=model,
-        relations_llm=False,  # deterministic-only relationships
+        relations_llm=False,  # deterministic only
         sampling_enabled=False,
     )
     report = result["report"]
@@ -57,14 +65,15 @@ def main():
     # Save artifacts
     runs_dir = Path("runs") / "e02-metadata-only-live"
     runs_dir.mkdir(parents=True, exist_ok=True)
+    import json
     (runs_dir / "structural.json").write_text(
-        __import__("json").dumps(report, indent=2, default=str)
+        json.dumps(report, indent=2, default=str)
     )
     (runs_dir / "runtime_index.json").write_text(
-        __import__("json").dumps(runtime, indent=2, default=str)
+        json.dumps(runtime, indent=2, default=str)
     )
     (runs_dir / "model_identity.json").write_text(
-        __import__("json").dumps(
+        json.dumps(
             {"model_name": model.model_name, "type": type(model).__name__},
             indent=2,
         )

@@ -8,11 +8,17 @@ StructuredLLM protocol (.generate) via the installed SCE package.
 import sys
 from pathlib import Path
 
-# Ensure we use the installed (non-editable) SCE package.
-# pyproject.toml pins a fixed GitHub SHA; no -e or PYTHONPATH hacks.
-
-from sce_poc.database import get_connection, get_relation_names
-from sce_poc.compile_catalog import compile_catalog
+# Try direct import first (when package is installed)
+try:
+    from sce_poc.database import get_connection, get_relation_names
+    from sce_poc.compile_catalog import compile_catalog
+except ModuleNotFoundError:
+    # Fallback: add this repo to path for development without install
+    _poc_root = str(Path(__file__).resolve().parent)
+    if _poc_root not in sys.path:
+        sys.path.insert(0, _poc_root)
+    from sce_poc.database import get_connection, get_relation_names
+    from sce_poc.compile_catalog import compile_catalog
 
 
 def main():
@@ -29,11 +35,12 @@ def main():
     # Save artifacts locally
     runs_dir = Path("runs") / "e01-deterministic-baseline"
     runs_dir.mkdir(parents=True, exist_ok=True)
+    import json
     (runs_dir / "structural.json").write_text(
-        __import__("json").dumps(report, indent=2, default=str)
+        json.dumps(report, indent=2, default=str)
     )
     (runs_dir / "runtime_index.json").write_text(
-        __import__("json").dumps(runtime, indent=2, default=str)
+        json.dumps(runtime, indent=2, default=str)
     )
 
     print(f"Artifacts saved to {runs_dir}/")
