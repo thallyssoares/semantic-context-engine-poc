@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-live = ["langchain-core>=0.3,<2", "langchain-openrouter>=0.3,<1"]
+live = ["langchain-core>=0.3,<2", "langchain-openrouter>=0.3,<1", "packaging>=23.2"]
 test = ["pytest>=8,<9"]
 
 [project.scripts]

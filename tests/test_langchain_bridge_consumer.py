@@ -13,7 +13,11 @@ from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
 from pydantic import BaseModel, PrivateAttr
 
-from sce_poc.experiments import run_live_demo
+from sce_poc.experiments import (
+    E02_OPENROUTER_MODEL_ID,
+    build_e02_openrouter_model,
+    run_live_demo,
+)
 
 _GRAINS = {
     "sales": ["day", "store_id", "product_id", "channel"],
@@ -145,40 +149,20 @@ def test_chat_openrouter_e02_limits_construct_and_bind_offline() -> None:
 
     sdk_client = Mock(name="mock-openrouter-sdk-client")
     with patch("openrouter.OpenRouter", return_value=sdk_client) as client_factory:
-        injected_client = openrouter_sdk.OpenRouter(
-            api_key="offline-test-placeholder",
-            retry_config=None,
-            timeout_ms=30_000,
-        )
-        model = openrouter.ChatOpenRouter(
-            model="openai/gpt-4.1-nano",
-            api_key="offline-test-placeholder",
-            client=injected_client,
-            temperature=0,
-            max_tokens=512,
-            max_retries=0,
-            timeout=30_000,
-            openrouter_provider={
-                "order": ["Azure"],
-                "allow_fallbacks": False,
-                "require_parameters": True,
-                "zdr": True,
-            },
-        )
+        model = build_e02_openrouter_model("offline-test-placeholder")
     client_factory.assert_called_once()
     assert client_factory.call_args.kwargs == {
         "api_key": "offline-test-placeholder",
         "retry_config": None,
         "timeout_ms": 30_000,
     }
-    assert model.client is injected_client
-    assert model.model_name == "openai/gpt-4.1-nano"
+    assert model.client is sdk_client
+    assert model.model_name == E02_OPENROUTER_MODEL_ID
     assert model.temperature == 0
     assert model.max_tokens == 512
     assert model.max_retries == 0
     assert model.request_timeout == 30_000
     assert model.openrouter_provider == {
-        "order": ["Azure"],
         "allow_fallbacks": False,
         "require_parameters": True,
         "zdr": True,
@@ -186,8 +170,23 @@ def test_chat_openrouter_e02_limits_construct_and_bind_offline() -> None:
     request_params = model._default_params
     assert request_params["max_tokens"] == 512
     assert request_params["provider"] == model.openrouter_provider
-    structured = model.with_structured_output(
-        SmokeOutput, method="json_schema", include_raw=True
-    )
+    with patch.object(
+        openrouter.ChatOpenRouter,
+        "bind",
+        autospec=True,
+        return_value=RunnableLambda(lambda value: value),
+    ) as bind:
+        structured = model.with_structured_output(SmokeOutput, include_raw=True)
+    bind.assert_called_once()
+    response_format = bind.call_args.kwargs["response_format"]
+    assert response_format["type"] == "json_schema"
+    assert response_format["json_schema"]["strict"] is True
     assert callable(structured.invoke)
     assert sdk_client.mock_calls == []
+
+
+def test_e02_factory_rejects_empty_key_without_environment_lookup() -> None:
+    from sce_poc.experiments import build_e02_openrouter_model
+
+    with pytest.raises(ValueError, match="non-empty OpenRouter key"):
+        build_e02_openrouter_model("")

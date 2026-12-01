@@ -30,16 +30,24 @@ LIVE_MAX_INPUT_PAYLOAD_BYTES = 64 * 1024
 LIVE_MAX_OUTPUT_PAYLOAD_BYTES = 16 * 1024
 LIVE_MAX_MODEL_TIMEOUT_SECONDS = 30.0
 LIVE_MAX_MODEL_RUN_SECONDS = 300.0
+E02_OPENROUTER_MODEL_ID = "particle-ai/particle-1:free"
+E02_FREE_REQUEST_INTERVAL_SECONDS = 3.1
 LIVE_MAX_ADAPTER_INVOCATIONS = (
     len(OBJECTS) * 4 * SCE_MAX_ATTEMPTS_PER_STAGE + 1 * SCE_MAX_ATTEMPTS_PER_STAGE
 )
 
 
 class _RunInvocationBudget:
-    def __init__(self, maximum: int) -> None:
+    def __init__(
+        self, maximum: int, *, minimum_invocation_interval_seconds: float = 0.0
+    ) -> None:
         self.maximum = maximum
+        self.minimum_invocation_interval_seconds = max(
+            0.0, minimum_invocation_interval_seconds
+        )
         self.used = 0
         self.started_at = time.monotonic()
+        self.last_invocation_at: float | None = None
         self.input_bytes = 0
         self.max_input_bytes = 0
         self.rejected_oversize = 0
@@ -77,7 +85,17 @@ class _RunInvocationBudget:
             raise ProviderPermanentError(
                 "PoC structured-model invocation budget exhausted"
             )
+        if self.last_invocation_at is not None:
+            remaining_interval = self.minimum_invocation_interval_seconds - (
+                time.monotonic() - self.last_invocation_at
+            )
+            if remaining_interval > 0:
+                time.sleep(remaining_interval)
+            if time.monotonic() - self.started_at >= LIVE_MAX_MODEL_RUN_SECONDS:
+                self.abort()
+                raise ProviderPermanentError("PoC model run wall-time budget exhausted")
         self.used += 1
+        self.last_invocation_at = time.monotonic()
         self.input_bytes += payload_bytes
         self.max_input_bytes = max(self.max_input_bytes, payload_bytes)
         return payload_bytes
@@ -96,6 +114,9 @@ class _RunInvocationBudget:
             "max_accepted_output_payload_bytes_per_invocation": LIVE_MAX_OUTPUT_PAYLOAD_BYTES,
             "max_timeout_passed_to_adapter_seconds": LIVE_MAX_MODEL_TIMEOUT_SECONDS,
             "max_model_run_wall_seconds": LIVE_MAX_MODEL_RUN_SECONDS,
+            "minimum_seconds_between_adapter_invocations": (
+                self.minimum_invocation_interval_seconds
+            ),
             "elapsed_model_run_wall_seconds": round(
                 time.monotonic() - self.started_at, 3
             ),
@@ -216,6 +237,63 @@ def _safe_model(model: Any) -> Any:
         ) from exc
 
 
+def build_e02_openrouter_model(api_key: str) -> Any:
+    """Build the reviewed free E02 client without reading env or making requests."""
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise ValueError("a non-empty OpenRouter key value is required")
+    try:
+        from langchain_openrouter import ChatOpenRouter
+        from openrouter import OpenRouter
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"langchain_openrouter", "openrouter"}:
+            raise
+        raise RuntimeError(
+            "Install the PoC live extra to build the E02 OpenRouter model"
+        ) from exc
+
+    class _StrictE02ChatOpenRouter(ChatOpenRouter):
+        """Keep the SCE bridge's default structured call on strict JSON Schema."""
+
+        def with_structured_output(
+            self,
+            schema=None,
+            *,
+            method: str = "json_schema",
+            include_raw: bool = False,
+            strict: bool | None = True,
+            **kwargs: Any,
+        ):
+            if method != "json_schema" or strict is False:
+                raise ValueError("E02 requires strict JSON Schema structured output")
+            return super().with_structured_output(
+                schema,
+                method="json_schema",
+                include_raw=include_raw,
+                strict=True,
+                **kwargs,
+            )
+
+    transport = OpenRouter(
+        api_key=api_key,
+        retry_config=None,
+        timeout_ms=30_000,
+    )
+    return _StrictE02ChatOpenRouter(
+        model=E02_OPENROUTER_MODEL_ID,
+        api_key=api_key,
+        client=transport,
+        temperature=0,
+        max_tokens=512,
+        max_retries=0,
+        timeout=30_000,
+        openrouter_provider={
+            "allow_fallbacks": False,
+            "require_parameters": True,
+            "zdr": True,
+        },
+    )
+
+
 def _is_deterministic_fake(model: Any) -> bool:
     return getattr(model, "provider_name", None) == "fake" or str(
         getattr(model, "model_name", "")
@@ -237,6 +315,16 @@ def _model_evidence(model: Any) -> dict[str, Any] | None:
         "transport_requests": "unknown unless the consumer adapter reports them",
         "cost": "not estimated; provider pricing and actual usage may be unavailable",
     }
+
+
+def _minimum_interval_for_models(models: tuple[Any, ...]) -> float:
+    if any(
+        model is not None
+        and getattr(model, "model_name", None) == E02_OPENROUTER_MODEL_ID
+        for model in models
+    ):
+        return E02_FREE_REQUEST_INTERVAL_SECONDS
+    return 0.0
 
 
 def _artifact_dir(experiment_id: str, root: Path | None = None) -> Path:
@@ -372,7 +460,11 @@ def run_live_demo(
     selected_llm = _safe_model(llm)
     selected_enrichment = _safe_model(enrichment_llm)
     selected_relations = _safe_model(relations_llm)
-    invocation_budget = _RunInvocationBudget(max_adapter_invocations)
+    raw_models = (selected_llm, selected_enrichment, selected_relations)
+    invocation_budget = _RunInvocationBudget(
+        max_adapter_invocations,
+        minimum_invocation_interval_seconds=_minimum_interval_for_models(raw_models),
+    )
     selected_llm = (
         _BudgetedStructuredLLM(selected_llm, invocation_budget)
         if selected_llm is not None

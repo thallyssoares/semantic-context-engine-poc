@@ -20,12 +20,15 @@ from sce_poc.evaluation import (
     load_ground_truth,
 )
 from sce_poc.experiments import (
+    E02_FREE_REQUEST_INTERVAL_SECONDS,
+    E02_OPENROUTER_MODEL_ID,
     LIVE_MAX_ADAPTER_INVOCATIONS,
     LIVE_MAX_INPUT_PAYLOAD_BYTES,
     LIVE_MAX_MODEL_RUN_SECONDS,
     LIVE_MAX_MODEL_TIMEOUT_SECONDS,
     LIVE_MAX_OUTPUT_PAYLOAD_BYTES,
     _BudgetedStructuredLLM,
+    _minimum_interval_for_models,
     _RunInvocationBudget,
     compare_models,
     experiment_e01_deterministic_baseline,
@@ -197,6 +200,7 @@ def test_live_demo_enforces_shared_adapter_invocation_budget(tmp_path: Path) -> 
         "max_accepted_output_payload_bytes_per_invocation": LIVE_MAX_OUTPUT_PAYLOAD_BYTES,
         "max_timeout_passed_to_adapter_seconds": LIVE_MAX_MODEL_TIMEOUT_SECONDS,
         "max_model_run_wall_seconds": LIVE_MAX_MODEL_RUN_SECONDS,
+        "minimum_seconds_between_adapter_invocations": 0.0,
         "elapsed_model_run_wall_seconds": result["request_budget"][
             "elapsed_model_run_wall_seconds"
         ],
@@ -295,6 +299,33 @@ def test_output_acceptance_limit_and_timeout_are_enforced_locally() -> None:
     with pytest.raises(ProviderPermanentError, match="wall-time budget"):
         expired_wrapper.generate("s", {}, {}, timeout_seconds=30)
     assert expired_model.calls == 0
+
+
+def test_e02_free_route_uses_provider_rate_limit_spacing(monkeypatch) -> None:
+    now = [100.0]
+    delays = []
+    monkeypatch.setattr("sce_poc.experiments.time.monotonic", lambda: now[0])
+
+    def sleep(seconds: float) -> None:
+        delays.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr("sce_poc.experiments.time.sleep", sleep)
+    budget = _RunInvocationBudget(
+        3,
+        minimum_invocation_interval_seconds=E02_FREE_REQUEST_INTERVAL_SECONDS,
+    )
+    budget.charge("one", {}, {})
+    now[0] += 0.5
+    budget.charge("two", {}, {})
+    assert delays == pytest.approx([2.6])
+    assert budget.evidence()["minimum_seconds_between_adapter_invocations"] == 3.1
+
+    free_model = DeterministicFakeLLM()
+    free_model.model_name = E02_OPENROUTER_MODEL_ID
+    assert _minimum_interval_for_models((free_model, None)) == 3.1
+    regular_model = DeterministicFakeLLM()
+    assert _minimum_interval_for_models((regular_model, None)) == 0.0
 
 
 @pytest.mark.parametrize("error_type", [ProviderTransientError, ProviderPermanentError])
