@@ -14,7 +14,9 @@ from langchain_core.runnables import RunnableLambda
 from pydantic import BaseModel, PrivateAttr
 
 from sce_poc.experiments import (
+    E02_NVIDIA_NIM_MODEL_ID,
     E02_OPENROUTER_MODEL_ID,
+    build_e02_nvidia_nim_model,
     build_e02_openrouter_model,
     run_live_demo,
 )
@@ -190,6 +192,114 @@ def test_e02_factory_rejects_empty_key_without_environment_lookup() -> None:
 
     with pytest.raises(ValueError, match="non-empty OpenRouter key"):
         build_e02_openrouter_model("")
+
+
+def test_nvidia_nim_factory_uses_strict_schema_once_and_no_telemetry() -> None:
+    nvidia = pytest.importorskip("langchain_nvidia_ai_endpoints")
+    from types import SimpleNamespace
+
+    class SmokeOutput(BaseModel):
+        ok: bool
+
+    client = SimpleNamespace(
+        mdl_name=E02_NVIDIA_NIM_MODEL_ID,
+        base_url="https://integrate.api.nvidia.com/v1",
+    )
+    with patch.object(
+        nvidia.chat_models,
+        "_build_clients",
+        return_value=(client, client),
+    ) as client_factory:
+        model = build_e02_nvidia_nim_model("offline-placeholder")
+
+    assert client_factory.call_count == 1
+    client_kwargs = client_factory.call_args.kwargs
+    assert client_kwargs["api_key"] == "offline-placeholder"
+    assert client_kwargs["mdl_name"] == E02_NVIDIA_NIM_MODEL_ID
+    assert client_kwargs["timeout"] == 30
+    assert client_kwargs["usage_telemetry_enabled"] is False
+    assert model.model == E02_NVIDIA_NIM_MODEL_ID
+    assert model.temperature == 0
+    assert model.max_tokens == 512
+    assert model.model_kwargs["reasoning_effort"] == "none"
+    assert model.usage_telemetry_enabled is False
+    assert "offline-placeholder" not in repr(model)
+
+    from langchain_core.runnables import RunnableLambda
+
+    fake_response = AIMessage(content='{"ok": true}')
+    with patch.object(
+        type(model),
+        "bind",
+        autospec=True,
+        return_value=RunnableLambda(lambda _input: fake_response),
+    ) as bind:
+        structured = model.with_structured_output(SmokeOutput, include_raw=True)
+        result = structured.invoke("offline synthetic input")
+
+    bind.assert_called_once()
+    request_format = bind.call_args.kwargs["response_format"]
+    assert request_format["type"] == "json_schema"
+    assert request_format["json_schema"]["strict"] is True
+    assert request_format["json_schema"]["schema"] == SmokeOutput.model_json_schema()
+    assert result == {"parsed": {"ok": True}, "raw": None, "parsing_error": None}
+
+
+def test_nvidia_nim_structured_adapter_stops_on_single_safe_error(tmp_path) -> None:
+    nvidia = pytest.importorskip("langchain_nvidia_ai_endpoints")
+    from types import SimpleNamespace
+
+    from langchain_core.runnables import RunnableLambda
+
+    client = SimpleNamespace(
+        mdl_name=E02_NVIDIA_NIM_MODEL_ID,
+        base_url="https://integrate.api.nvidia.com/v1",
+    )
+    with patch.object(
+        nvidia.chat_models,
+        "_build_clients",
+        return_value=(client, client),
+    ):
+        model = build_e02_nvidia_nim_model("offline-placeholder")
+
+    marker = "SYNTHETIC_NVIDIA_ERROR_BODY_SECRET"
+
+    class SyntheticHTTPError(Exception):
+        def __init__(self) -> None:
+            super().__init__(marker)
+            self.body = {"error": marker}
+            self.headers = {"authorization": marker}
+
+    def fail(_input):
+        raise SyntheticHTTPError()
+
+    with patch.object(
+        type(model), "bind", autospec=True, return_value=RunnableLambda(fail)
+    ) as bind:
+        result = run_live_demo(
+            model,
+            sampling_enabled=False,
+            live_authorized=True,
+            namespace="poc_test_nvidia_error",
+            experiment_id="nvidia-error-redaction",
+            root=tmp_path,
+        )
+    bind.assert_called_once()
+    assert result["request_budget"]["used_sce_adapter_invocations"] == 1
+    assert result["request_budget"]["aborted_after_adapter_error"] is True
+    failures = result["request_budget"]["safe_adapter_failures"]
+    assert len(failures) == 1
+    assert failures[0]["stage"] == "taxonomy"
+    assert failures[0]["adapter_invocation_ordinal"] == 1
+    assert failures[0]["category"] == "transport_or_model_error"
+    assert "http_status" not in failures[0]
+    assert isinstance(failures[0]["adapter_duration_seconds"], float)
+    serialized_artifacts = "".join(
+        path.read_text(encoding="utf-8")
+        for path in (tmp_path / "nvidia-error-redaction").glob("*.json")
+    )
+    assert marker not in serialized_artifacts
+    assert "SyntheticHTTPError" not in serialized_artifacts
 
 
 @pytest.mark.parametrize(

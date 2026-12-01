@@ -57,7 +57,7 @@ def compute_ground_truth(connection: duckdb.DuckDBPyConnection) -> dict[str, Any
     ).fetchone()
     if row is None:
         raise RuntimeError("SQL ground-truth query returned no result row")
-    naive_target, preaggregated_target = connection.execute(
+    target_row = connection.execute(
         """WITH naive AS (
                SELECT SUM(t.target) AS total
                FROM sales s JOIN monthly_targets t
@@ -73,8 +73,9 @@ def compute_ground_truth(connection: duckdb.DuckDBPyConnection) -> dict[str, Any
            )
            SELECT naive.total, safe.total FROM naive CROSS JOIN safe"""
     ).fetchone()
-    if naive_target is None or preaggregated_target is None:
+    if target_row is None:
         raise RuntimeError("SQL target comparison returned a NULL result")
+    naive_target, preaggregated_target = target_row
     monthly_row = connection.execute(
         "SELECT SUM(target) FROM monthly_targets"
     ).fetchone()
@@ -86,6 +87,11 @@ def compute_ground_truth(connection: duckdb.DuckDBPyConnection) -> dict[str, Any
     monthly_total, inventory_grain = monthly_row[0], inventory_row[0]
     if monthly_total is None or inventory_grain is None:
         raise RuntimeError("SQL ground-truth aggregate returned NULL")
+    hierarchy_row = connection.execute(
+        "SELECT COUNT(DISTINCT (department, category, subcategory)) FROM products"
+    ).fetchone()
+    if hierarchy_row is None or hierarchy_row[0] is None:
+        raise RuntimeError("SQL hierarchy aggregate returned no result")
     result = {
         "sales_row_count": row[0],
         "distinct_day_store_product_combinations": row[1],
@@ -100,8 +106,6 @@ def compute_ground_truth(connection: duckdb.DuckDBPyConnection) -> dict[str, Any
         "gross_revenue_coverage_web": f"{row[7]}/{row[8]}",
         "gross_revenue_coverage_store": f"{row[9]}/{row[10]}",
         "daily_inventory_grain_rows": inventory_grain,
-        "product_hierarchy_levels": connection.execute(
-            "SELECT COUNT(DISTINCT (department, category, subcategory)) FROM products"
-        ).fetchone()[0],
+        "product_hierarchy_levels": hierarchy_row[0],
     }
     return result

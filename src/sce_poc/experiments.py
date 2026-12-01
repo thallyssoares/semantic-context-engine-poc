@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -31,6 +32,7 @@ LIVE_MAX_OUTPUT_PAYLOAD_BYTES = 16 * 1024
 LIVE_MAX_MODEL_TIMEOUT_SECONDS = 30.0
 LIVE_MAX_MODEL_RUN_SECONDS = 300.0
 E02_OPENROUTER_MODEL_ID = "particle-ai/particle-1:free"
+E02_NVIDIA_NIM_MODEL_ID = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 E02_FREE_REQUEST_INTERVAL_SECONDS = 3.1
 _SAFE_ERROR_CATEGORIES = {
     "http_4xx",
@@ -43,6 +45,62 @@ _SAFE_STAGES = {"taxonomy", "families", "synthesis", "grain_correction", "relati
 LIVE_MAX_ADAPTER_INVOCATIONS = (
     len(OBJECTS) * 4 * SCE_MAX_ATTEMPTS_PER_STAGE + 1 * SCE_MAX_ATTEMPTS_PER_STAGE
 )
+
+
+class _PocLangChainAdapter:
+    """Keep PoC diagnostics beside, not dynamically on, the SCE adapter."""
+
+    def __init__(self, adapter: LangChainStructuredLLM, source: Any) -> None:
+        self._adapter = adapter
+        self._poc_safe_diagnostic_source = source
+
+    @property
+    def provider_name(self) -> str:
+        return self._adapter.provider_name
+
+    @property
+    def model_name(self) -> str:
+        return self._adapter.model_name
+
+    @property
+    def prompt_version(self) -> str:
+        return self._adapter.prompt_version
+
+    @property
+    def request_count(self) -> int:
+        return self._adapter.request_count
+
+    @property
+    def stage_calls(self) -> dict[str, int]:
+        return self._adapter.stage_calls
+
+    @property
+    def retry_count(self) -> int:
+        return self._adapter.retry_count
+
+    @property
+    def usage_totals(self) -> dict[str, int]:
+        return self._adapter.usage_totals
+
+    @property
+    def last_usage(self) -> dict[str, int]:
+        return self._adapter.last_usage
+
+    @property
+    def total_duration_seconds(self) -> float:
+        return self._adapter.total_duration_seconds
+
+    def generate(
+        self,
+        stage: str,
+        context: Mapping[str, Any],
+        schema: Mapping[str, Any],
+        *,
+        timeout_seconds: float,
+    ) -> Mapping[str, Any]:
+        return self._adapter.generate(
+            stage, context, schema, timeout_seconds=timeout_seconds
+        )
 
 
 class _RunInvocationBudget:
@@ -292,15 +350,11 @@ def _safe_model(model: Any) -> Any:
     else:
         base_chat_model_type = BaseChatModel
     if base_chat_model_type is not None and isinstance(model, base_chat_model_type):
-        adapter = LangChainStructuredLLM(model)
-        adapter._poc_safe_diagnostic_source = model
-        return adapter
+        return _PocLangChainAdapter(LangChainStructuredLLM(model), model)
     if callable(getattr(model, "generate", None)):
         return model
     try:
-        adapter = LangChainStructuredLLM(model)
-        adapter._poc_safe_diagnostic_source = model
-        return adapter
+        return _PocLangChainAdapter(LangChainStructuredLLM(model), model)
     except ImportError as exc:
         raise RuntimeError(
             "Install the PoC live extra to use an instantiated LangChain model"
@@ -396,6 +450,112 @@ def build_e02_openrouter_model(api_key: str) -> Any:
             "require_parameters": True,
             "zdr": True,
         },
+    )
+
+
+def build_e02_nvidia_nim_model(api_key: str) -> Any:
+    """Build a bounded, single-inference NVIDIA NIM LangChain model offline.
+
+    This factory never reads environment variables or invokes the provider. The
+    caller owns the key and must separately authorize any live run.
+    """
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise ValueError("a non-empty NVIDIA API key value is required")
+    try:
+        from langchain_nvidia_ai_endpoints import ChatNVIDIA
+    except ModuleNotFoundError as exc:
+        if exc.name != "langchain_nvidia_ai_endpoints":
+            raise
+        raise RuntimeError(
+            "Install the PoC NVIDIA extra to build the NVIDIA NIM model"
+        ) from exc
+    from langchain_core.output_parsers import JsonOutputParser
+    from langchain_core.runnables import RunnableLambda
+    from pydantic import PrivateAttr
+
+    class _SingleRequestStrictChatNVIDIA(ChatNVIDIA):
+        """Adapt SCE include_raw contract without ChatNVIDIA fallback requests."""
+
+        _poc_last_safe_failure: dict[str, Any] | None = PrivateAttr(default=None)
+
+        def with_structured_output(
+            self,
+            schema,
+            *,
+            include_raw: bool = False,
+            **kwargs: Any,
+        ):
+            if kwargs:
+                raise ValueError("NVIDIA E02 accepts only strict JSON-Schema output")
+            if type(include_raw) is not bool:
+                raise ValueError("include_raw must be a boolean")
+            schema_factory = getattr(schema, "model_json_schema", None)
+            if not callable(schema_factory):
+                raise TypeError("NVIDIA E02 requires an SCE Pydantic schema")
+            schema_value = schema_factory()
+            schema_name = getattr(schema, "__name__", "sce_response")
+            bound = self.bind(
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": schema_name,
+                        "schema": schema_value,
+                        "strict": True,
+                    },
+                }
+            )
+            parser = JsonOutputParser()
+
+            def invoke_once(input: Any, config: Any = None) -> dict[str, Any]:
+                self._poc_last_safe_failure = None
+                try:
+                    message = (
+                        bound.invoke(input)
+                        if config is None
+                        else bound.invoke(input, config=config)
+                    )
+                    parsed = parser.invoke(message)
+                    return {
+                        "parsed": parsed,
+                        "raw": None,
+                        "parsing_error": None,
+                    }
+                except Exception as exc:
+                    try:
+                        status = getattr(exc, "status_code", None)
+                    except Exception:  # noqa: BLE001 - exotic error properties are ignored.
+                        status = None
+                    if type(status) is not int or not 100 <= status <= 599:
+                        status = None
+                    if status == 429:
+                        category = "rate_limited"
+                    elif status is not None and 400 <= status <= 499:
+                        category = "http_4xx"
+                    elif status is not None and 500 <= status <= 599:
+                        category = "http_5xx"
+                    elif status is not None:
+                        category = "http_other"
+                    else:
+                        category = "transport_or_model_error"
+                    self._poc_last_safe_failure = {
+                        "category": category,
+                        "http_status": status,
+                    }
+                    raise
+
+            # One bound model invocation, one parser. No alternate format,
+            # tool-call retry, or hidden second model invocation is attempted.
+            return RunnableLambda(invoke_once)
+
+    nvidia_model_type: Any = _SingleRequestStrictChatNVIDIA
+    return nvidia_model_type(
+        model=E02_NVIDIA_NIM_MODEL_ID,
+        nvidia_api_key=api_key,
+        temperature=0,
+        max_completion_tokens=512,
+        model_kwargs={"reasoning_effort": "none"},
+        usage_telemetry_enabled=False,
+        timeout=30,
     )
 
 
