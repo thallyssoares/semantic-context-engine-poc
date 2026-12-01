@@ -1,7 +1,6 @@
 # Ignore runtime artifacts and experiment outputs
 runs/
 *.db
-*.sql
 *.parquet
 *.json
 # Ignore Python virtual environment
