@@ -16,6 +16,7 @@ from sce_poc.evaluation import (
     load_ground_truth,
 )
 from sce_poc.experiments import (
+    LIVE_MAX_ADAPTER_INVOCATIONS,
     compare_models,
     experiment_e01_deterministic_baseline,
     experiment_e02_deterministic_fake,
@@ -164,6 +165,42 @@ def test_run_live_requires_an_injected_model_and_accepts_layer_models(
     assert result["report"]["status"] == "published"
     assert enrichment.calls
     assert relations.calls
+
+
+def test_live_demo_enforces_shared_adapter_invocation_budget(tmp_path: Path) -> None:
+    model = DeterministicFakeLLM()
+    result = run_live_demo(
+        model,
+        namespace="poc_test_request_budget",
+        max_adapter_invocations=1,
+        root=tmp_path,
+    )
+    assert result["report"]["status"] == "failed"
+    assert len(model.calls) == 1
+    assert result["request_budget"] == {
+        "max_sce_adapter_invocations": 1,
+        "used_sce_adapter_invocations": 1,
+        "remaining_sce_adapter_invocations": 0,
+        "object_count": 6,
+        "max_sce_attempts_per_stage": 2,
+        "transport_requests": "not bounded or observed by this adapter counter",
+    }
+    config = json.loads(
+        (tmp_path / "e02-metadata-only-live" / "experiment_config.json").read_text()
+    )
+    assert config["request_budget"]["max_sce_adapter_invocations"] == 1
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, LIVE_MAX_ADAPTER_INVOCATIONS + 1, 1.5])
+def test_live_invocation_budget_rejects_invalid_values(
+    tmp_path: Path, value: object
+) -> None:
+    with pytest.raises(ValueError, match="max_adapter_invocations"):
+        run_live_demo(
+            DeterministicFakeLLM(),
+            max_adapter_invocations=value,  # type: ignore[arg-type]
+            root=tmp_path,
+        )
 
 
 def test_non_test_models_require_explicit_live_authorization(tmp_path: Path) -> None:

@@ -11,11 +11,64 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
-from semantic_context_engine import DeterministicFakeLLM, LangChainStructuredLLM
+from semantic_context_engine import (
+    DeterministicFakeLLM,
+    LangChainStructuredLLM,
+)
+from semantic_context_engine.errors import ProviderPermanentError
 
 from sce_poc.compile_catalog import CatalogSession
-from sce_poc.database import compute_ground_truth
+from sce_poc.database import OBJECTS, compute_ground_truth
 from sce_poc.evaluation import load_ground_truth, run_full_evaluation
+
+# Pinned SCE 0.3.0 currently has at most four generation stages per object
+# (taxonomy, families, synthesis, one grain correction), two attempts per
+# stage, and one relationship stage. The app-owned budget is a second guard
+# against a future SCE change increasing that documented bound silently.
+SCE_MAX_ATTEMPTS_PER_STAGE = 2
+LIVE_MAX_ADAPTER_INVOCATIONS = (
+    len(OBJECTS) * 4 * SCE_MAX_ATTEMPTS_PER_STAGE + 1 * SCE_MAX_ATTEMPTS_PER_STAGE
+)
+
+
+class _RunInvocationBudget:
+    def __init__(self, maximum: int) -> None:
+        self.maximum = maximum
+        self.used = 0
+
+    def charge(self) -> None:
+        if self.used >= self.maximum:
+            raise ProviderPermanentError(
+                "PoC structured-model invocation budget exhausted"
+            )
+        self.used += 1
+
+    def evidence(self) -> dict[str, Any]:
+        return {
+            "max_sce_adapter_invocations": self.maximum,
+            "used_sce_adapter_invocations": self.used,
+            "remaining_sce_adapter_invocations": self.maximum - self.used,
+            "object_count": len(OBJECTS),
+            "max_sce_attempts_per_stage": SCE_MAX_ATTEMPTS_PER_STAGE,
+            "transport_requests": "not bounded or observed by this adapter counter",
+        }
+
+
+class _BudgetedStructuredLLM:
+    """Share one app-local adapter-invocation budget across model layers."""
+
+    def __init__(self, adapter: Any, budget: _RunInvocationBudget) -> None:
+        self._adapter = adapter
+        self._budget = budget
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._adapter, name)
+
+    def generate(self, stage, context, schema, *, timeout_seconds):
+        self._budget.charge()
+        return self._adapter.generate(
+            stage, context, schema, timeout_seconds=timeout_seconds
+        )
 
 
 def _json_default(value: Any) -> Any:
@@ -108,6 +161,7 @@ def _capture(
     sampling: bool = False,
     elapsed_seconds: float | None = None,
     overrides_applied: bool = False,
+    request_budget: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     out = _artifact_dir(experiment_id, root)
     sql_actual = compute_ground_truth(session.connection)
@@ -140,6 +194,7 @@ def _capture(
         "sampling_policy": session.engine.config.sampling,
         "profiling_policy": session.engine.config.profiling,
         "elapsed_seconds": elapsed_seconds,
+        "request_budget": request_budget,
         "cost": "unknown/not estimated"
         if model is not None
         else "not applicable (no model)",
@@ -187,6 +242,7 @@ def run_live_demo(
     namespace: str = "poc_byol",
     experiment_id: str = "e02-metadata-only-live",
     comparison_label: str | None = None,
+    max_adapter_invocations: int = LIVE_MAX_ADAPTER_INVOCATIONS,
     root: Path | None = None,
 ) -> dict[str, Any]:
     """Run against caller-owned, pre-instantiated model(s); no factory or env routing."""
@@ -196,9 +252,34 @@ def run_live_demo(
         )
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", experiment_id):
         raise ValueError("experiment_id must be a short path-safe identifier")
+    if (
+        isinstance(max_adapter_invocations, bool)
+        or not isinstance(max_adapter_invocations, int)
+        or not 1 <= max_adapter_invocations <= LIVE_MAX_ADAPTER_INVOCATIONS
+    ):
+        raise ValueError(
+            "max_adapter_invocations must be an integer from 1 to "
+            f"{LIVE_MAX_ADAPTER_INVOCATIONS}"
+        )
     selected_llm = _safe_model(llm)
     selected_enrichment = _safe_model(enrichment_llm)
     selected_relations = _safe_model(relations_llm)
+    invocation_budget = _RunInvocationBudget(max_adapter_invocations)
+    selected_llm = (
+        _BudgetedStructuredLLM(selected_llm, invocation_budget)
+        if selected_llm is not None
+        else None
+    )
+    selected_enrichment = (
+        _BudgetedStructuredLLM(selected_enrichment, invocation_budget)
+        if selected_enrichment is not None
+        else None
+    )
+    selected_relations = (
+        _BudgetedStructuredLLM(selected_relations, invocation_budget)
+        if selected_relations is not None
+        else None
+    )
     selected_models = [
         model
         for model in (selected_llm, selected_enrichment, selected_relations)
@@ -236,7 +317,9 @@ def run_live_demo(
             model=model_evidence,
             sampling=sampling_enabled,
             elapsed_seconds=time.perf_counter() - started,
+            request_budget=invocation_budget.evidence(),
         )
+        result["request_budget"] = invocation_budget.evidence()
         result["live_provider_executed"] = any(
             not _is_deterministic_fake(model) for model in selected_models
         )
