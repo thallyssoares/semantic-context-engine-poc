@@ -7,7 +7,6 @@ Uses package-relative paths for seed data so it works when installed.
 
 import pathlib
 import duckdb
-from typing import list
 
 
 def get_connection():
@@ -44,9 +43,9 @@ def get_relation_names() -> list[dict[str, str]]:
     """
     poC_root = pathlib.Path(__file__).resolve().parent.parent.parent
     return [
-        {"key": "sales", "fqn": str(base / "data" / "seed.sql")},
-        {"key": "stores", "fqn": str(base / "data" / "seed.sql")},
-        {"key": "monthly_targets", "fqn": str(base / "data" / "seed.sql")},
-        {"key": "events", "fqn": str(base / "data" / "seed.sql")},
+        {"key": "sales", "fqn": str(poC_root / "data" / "seed.sql")},
+        {"key": "stores", "fqn": str(poC_root / "data" / "seed.sql")},
+        {"key": "monthly_targets", "fqn": str(poC_root / "data" / "seed.sql")},
+        {"key": "events", "fqn": str(poC_root / "data" / "seed.sql")},
     ]
 
