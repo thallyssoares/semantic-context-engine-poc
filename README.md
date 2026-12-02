@@ -1,6 +1,6 @@
 # Semantic Context Engine consumer PoC
 
-This is a small synthetic retail analytics consumer of Semantic Context Engine (SCE) **0.3.0**, pinned to commit `52bef8ad2e00f1730b0b6d13c812005252a6dc73`. It installs SCE as a normal Git dependency; no SCE source, example, or test code is copied into this repository.
+This is a small synthetic retail analytics consumer of Semantic Context Engine (SCE) **0.3.0**, pinned to diagnostic-only commit `2a2d0131cebaf3efdaa2821eec67a9839cfe4afe` (the original prompts and schemas; before the separate role-enum change). It installs SCE as a normal Git dependency; no SCE source, example, or test code is copied into this repository.
 
 ## Install and run without a provider
 
@@ -56,22 +56,35 @@ The configured variant is currently listed at $0 per input/output token, so no t
 
 Primary references checked 2026-12-01: [Particle-1 free variant, pricing and JSON-Schema support](https://openrouter.ai/particle-ai/particle-1%3Afree), [OpenRouter free-tier limits](https://openrouter.ai/collections/free-models), [OpenRouter provider privacy and ZDR directory](https://openrouter.ai/providers), [Gemma free variant schema limitation](https://openrouter.ai/google/gemma-4-26b-a4b-it%3Afree), and [ChatOpenRouter reference](https://reference.langchain.com/python/langchain-openrouter/chat_models/ChatOpenRouter).
 
-### NVIDIA NIM direct alternative (offline prepared)
+### NVIDIA NIM direct alternative (single-object diagnostic prepared)
 
 The E02 alternative is NVIDIA's hosted free endpoint `nvidia/nemotron-3.5-super-vl-120b-a12b`, reached directly at NVIDIA's NIM API through LangChain `ChatNVIDIA`. On 2026-12-02, NVIDIA's model page listed a free API endpoint and structured output, and its API reference documented `response_format` with JSON Schema. NVIDIA says Developer Program access to NIM API endpoints is free for prototyping; this is not production licensing. The public pages reviewed did not state a fixed per-user request quota or uptime commitment, so the PoC does not claim one. Availability and free-tier terms can change.
 
 Install the opt-in integration with `python -m pip install '.[nvidia]'`. After choosing a model and approving a specific live test, an application supplies the already-held key explicitly; the factory does not read environment variables, make a request, or select a fallback:
 
+For the first controlled diagnostic, the PoC now exposes a one-object, fail-fast runner. It accepts a caller-created model instance, does not read environment variables, and cannot initiate a provider request by itself. Offline verification uses a deterministic fake:
+
 ```python
-from sce_poc.experiments import build_e02_nvidia_nim_model, run_live_demo
+from semantic_context_engine import DeterministicFakeLLM
+from sce_poc.experiments import run_e02_nvidia_single_object
+
+result = run_e02_nvidia_single_object(DeterministicFakeLLM())
+```
+
+The prepared live invocation (not run by this validation) uses only the `sales` fixture object, disables sampling and relationship discovery, sets SCE `fail_fast=True`, and caps the SCE adapter budget at 8 invocations (one object × four generation stages × two attempts; fail-fast is intended to stop earlier on an error). The model factory fixes `max_completion_tokens=512` and the run records that configured cap. A maintainer must separately authorize a live request and inject the exact NVIDIA NIM model instance from `build_e02_nvidia_nim_model`; use `run_e02_nvidia_single_object(model, live_authorized=True)` only then. It refuses an unexpected model ID or an installed SCE commit other than the exact diagnostic pin. The configured output cap is not evidence that an arbitrary injected model enforces it, and the adapter budget cannot bound internal SDK retries or provider-side work.
+
+Example construction remains explicit and is not executed here:
+
+```python
+from sce_poc.experiments import build_e02_nvidia_nim_model, run_e02_nvidia_single_object
 
 model = build_e02_nvidia_nim_model(api_key)
-result = run_live_demo(model, sampling_enabled=False, live_authorized=True)
+result = run_e02_nvidia_single_object(model, live_authorized=True)
 ```
 
 The factory sets the model ID, `temperature=0`, `reasoning_effort="none"`, 512 maximum completion tokens, a 30-second NVIDIA client timeout, and disables LangChain NVIDIA's content-free usage telemetry. It adapts the SCE bridge's required `include_raw=True` envelope without retaining raw output. LangChain's standard `ChatNVIDIA.with_structured_output` rejects `include_raw=True` and its current implementation can try multiple structured-output formats; this PoC override instead binds one strict `json_schema` response format and makes one model invocation, with local SCE Pydantic validation still applied. The model endpoint's native schema support is documented, but actual compatibility with SCE schemas has not been live-verified. A rejected schema fails closed.
 
-The model SDK does not retry the inference POST in the reviewed implementation; the PoC's run budget also stops after the first adapter error. NVIDIA's client can poll after HTTP 202, so one adapter invocation may include status-poll GETs. Its 30-second timeout applies to HTTP requests and the polling deadline; an in-flight poll can extend total elapsed time, so this is not a hard whole-call cancellation guarantee. NVIDIA's SDK turns HTTP failures into generic exceptions, but records the response on its private sync client; the PoC serializes calls through this wrapper, compares response identity, and reads only a fresh numeric `status_code`, never the error message, body, or headers. Typed timeout exceptions and local JSON parse/Pydantic validation errors receive separate safe categories. This status capture relies on the SDK's private `last_response` field and falls back to generic classification if that implementation changes. The local E02 caps remain 50 adapter invocations, 64 KiB input, 16 KiB returned output, and 300 seconds checked between calls. No fixed provider request quota, guaranteed billing ceiling, zero-retention promise, or privacy property beyond the documented setting is asserted. Only the canonical synthetic fixture may be sent; inputs and outputs go to NVIDIA's hosted endpoint, so do not use private schemas or data.
+The model SDK does not retry the inference POST in the reviewed implementation; the PoC's run budget also stops after the first adapter error. NVIDIA's client can poll after HTTP 202, so one adapter invocation may include status-poll GETs. Its 30-second timeout applies to HTTP requests and the polling deadline; an in-flight poll can extend total elapsed time, so this is not a hard whole-call cancellation guarantee. NVIDIA's SDK turns HTTP failures into generic exceptions, but records the response on its private sync client; the PoC serializes calls through this wrapper, compares response identity, and reads only a fresh numeric `status_code`, never the error message, body, or headers. Typed timeout exceptions and local JSON parse/Pydantic validation errors receive separate safe categories. This status capture relies on the SDK's private `last_response` field and falls back to generic classification if that implementation changes. The E02 single-object path caps at 8 SCE adapter invocations, 64 KiB input, 16 KiB returned output, and a 300-second run budget checked between calls. No fixed provider request quota, guaranteed billing ceiling, zero-retention promise, or privacy property beyond the documented setting is asserted. Only the canonical synthetic `sales` fixture object may be sent in this diagnostic; inputs and outputs go to NVIDIA's hosted endpoint, so do not use private schemas or data.
 
 Primary references checked 2026-12-02: [NVIDIA Nemotron 3.5 Super model page and free endpoint status](https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b), [NVIDIA NIM chat-completions API and JSON Schema response format](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3_5-super-vl-120b-a12b-infer), [NVIDIA Developer Program free prototyping access and production distinction](https://docs.api.nvidia.com/nim/docs/product), [NVIDIA API Catalog quickstart and key setup](https://docs.api.nvidia.com/nim/docs/api-quickstart), and [LangChain ChatNVIDIA reference](https://reference.langchain.com/python/langchain-nvidia-ai-endpoints/chat_models/ChatNVIDIA).
 

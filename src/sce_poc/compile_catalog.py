@@ -75,6 +75,7 @@ class CatalogSession:
     storage: Any
     registry: Registry
     engine: SemanticEngine
+    objects: tuple[dict[str, str], ...]
 
     @classmethod
     def create(
@@ -112,7 +113,14 @@ class CatalogSession:
             enrichment_llm=enrichment_llm,
             relations_llm=relations_llm,
         )
-        return cls(selected_namespace, connection, storage, registry, engine)
+        return cls(
+            selected_namespace,
+            connection,
+            storage,
+            registry,
+            engine,
+            tuple(dict(item) for item in selected_objects),
+        )
 
     def sync(
         self,
@@ -120,12 +128,14 @@ class CatalogSession:
         enrich: bool = False,
         relations: bool = True,
         recompile: bool = False,
+        fail_fast: bool = False,
     ) -> dict[str, Any]:
         return self.engine.sync(
             publish=True,
             enrich=enrich,
             relations=relations,
             recompile=recompile,
+            fail_fast=fail_fast,
         )
 
     def runtime(self, *, close_database: bool = False) -> dict[str, Any]:
@@ -136,7 +146,7 @@ class CatalogSession:
         tool = view.as_tool()
         index = tool()
         details: list[dict[str, Any]] = []
-        keys = [item["key"] for item in OBJECTS]
+        keys = [item["key"] for item in self.objects]
         for offset in range(0, len(keys), 3):
             details.append(tool(objects=keys[offset : offset + 3]))
         return {"catalog_index": index, "object_details": details}

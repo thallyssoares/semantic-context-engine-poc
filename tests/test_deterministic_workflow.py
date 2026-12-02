@@ -21,6 +21,9 @@ from sce_poc.evaluation import (
 )
 from sce_poc.experiments import (
     E02_FREE_REQUEST_INTERVAL_SECONDS,
+    E02_NVIDIA_MAX_OUTPUT_TOKENS,
+    E02_NVIDIA_SINGLE_OBJECT_KEY,
+    E02_NVIDIA_SINGLE_OBJECT_MAX_ADAPTER_INVOCATIONS,
     E02_OPENROUTER_MODEL_ID,
     LIVE_MAX_ADAPTER_INVOCATIONS,
     LIVE_MAX_INPUT_PAYLOAD_BYTES,
@@ -38,6 +41,7 @@ from sce_poc.experiments import (
     experiment_e05_incremental_compilation,
     experiment_human_override_precedence,
     prepare_wide_object,
+    run_e02_nvidia_single_object,
     run_live_demo,
 )
 
@@ -220,6 +224,70 @@ def test_live_demo_enforces_shared_adapter_invocation_budget(tmp_path: Path) -> 
         (tmp_path / "e02-metadata-only-live" / "experiment_config.json").read_text()
     )
     assert config["request_budget"]["max_sce_adapter_invocations"] == 1
+
+
+def test_e02_nvidia_single_object_runs_scoped_offline_and_records_limits(
+    tmp_path: Path,
+) -> None:
+    model = DeterministicFakeLLM()
+    result = run_e02_nvidia_single_object(model, root=tmp_path)
+
+    assert result["report"]["status"] == "published"
+    assert result["live_provider_executed"] is False
+    assert result["evaluation"]["sql_ground_truth"]["status"] == "pass"
+    assert result["request_budget"]["object_count"] == 1
+    assert (
+        result["request_budget"]["max_sce_adapter_invocations"]
+        == E02_NVIDIA_SINGLE_OBJECT_MAX_ADAPTER_INVOCATIONS
+    )
+    assert result["request_budget"]["used_sce_adapter_invocations"] <= 8
+    assert result["runtime"]["catalog_index"]["status"] == "fresh"
+    runtime_keys = {
+        item["chave"]
+        for batch in result["runtime"]["object_details"]
+        for item in batch.get("data", {}).get("objetos", [])
+    }
+    assert runtime_keys == {E02_NVIDIA_SINGLE_OBJECT_KEY}
+    assert {item["chave"] for item in result["runtime"]["catalog_index"]["data"]} == {
+        E02_NVIDIA_SINGLE_OBJECT_KEY
+    }
+
+    config = json.loads(
+        (tmp_path / "e02-nvidia-single-object" / "experiment_config.json").read_text()
+    )
+    assert config["object_scope"] == [E02_NVIDIA_SINGLE_OBJECT_KEY]
+    assert config["fail_fast"] is True
+    assert config["relations_enabled"] is False
+    assert config["sampling_enabled"] is False
+    assert config["configured_max_output_tokens"] == E02_NVIDIA_MAX_OUTPUT_TOKENS
+    assert config["request_budget"]["object_count"] == 1
+
+
+def test_e02_nvidia_single_object_stops_after_first_offline_model_error(
+    tmp_path: Path,
+) -> None:
+    class BrokenFake:
+        provider_name = "fake"
+        model_name = "deterministic-fake-e02-error"
+        calls = 0
+
+        def generate(self, stage, context, schema, *, timeout_seconds):
+            self.calls += 1
+            raise RuntimeError("synthetic sensitive marker must never be serialized")
+
+    model = BrokenFake()
+    result = run_e02_nvidia_single_object(model, root=tmp_path)
+    assert result["report"]["status"] == "failed"
+    assert result["live_provider_executed"] is False
+    assert model.calls == 1
+    assert result["request_budget"]["used_sce_adapter_invocations"] == 1
+    assert result["request_budget"]["aborted_after_adapter_error"] is True
+    assert result["request_budget"]["safe_adapter_failures"][0]["stage"] == "taxonomy"
+    assert result["request_budget"]["safe_adapter_failures"][0]["category"] == (
+        "transport_or_model_error"
+    )
+    for path in (tmp_path / "e02-nvidia-single-object").glob("*.json"):
+        assert "synthetic sensitive marker" not in path.read_text()
 
 
 def test_model_input_payload_limit_accepts_exact_boundary_and_rejects_over() -> None:

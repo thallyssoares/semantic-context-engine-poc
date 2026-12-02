@@ -18,6 +18,7 @@ from sce_poc.experiments import (
     E02_OPENROUTER_MODEL_ID,
     build_e02_nvidia_nim_model,
     build_e02_openrouter_model,
+    run_e02_nvidia_single_object,
     run_live_demo,
 )
 
@@ -134,6 +135,84 @@ def test_base_chat_model_bridge_runs_end_to_end_without_transport(tmp_path) -> N
     )
 
 
+def test_e02_nvidia_prepared_runner_uses_one_real_basechat_fake_end_to_end(
+    tmp_path,
+) -> None:
+    model = FixtureBaseChatModel()
+    result = run_e02_nvidia_single_object(model, root=tmp_path)
+
+    assert result["report"]["status"] == "published"
+    assert result["live_provider_executed"] is False
+    assert result["request_budget"]["object_count"] == 1
+    assert result["request_budget"]["max_sce_adapter_invocations"] == 8
+    assert result["runtime"]["catalog_index"]["status"] == "fresh"
+    assert [entry["chave"] for entry in result["runtime"]["catalog_index"]["data"]] == [
+        "sales"
+    ]
+    assert (
+        result["runtime"]["object_details"][0]["data"]["objetos"][0]["chave"] == "sales"
+    )
+    assert model._calls
+    assert all(call.startswith("sales:") for call in model._calls)
+    config = json.loads(
+        (tmp_path / "e02-nvidia-single-object" / "experiment_config.json").read_text()
+    )
+    assert config["object_scope"] == ["sales"]
+    assert config["fail_fast"] is True
+    assert config["relations_enabled"] is False
+    assert config["sampling_enabled"] is False
+    assert config["configured_max_output_tokens"] == 512
+
+
+def test_e02_nvidia_runner_prepares_exact_model_configuration_without_invoking_it(
+    monkeypatch,
+) -> None:
+    nvidia = pytest.importorskip("langchain_nvidia_ai_endpoints")
+    from types import SimpleNamespace
+
+    from sce_poc import experiments
+
+    client = SimpleNamespace(
+        mdl_name=E02_NVIDIA_NIM_MODEL_ID,
+        base_url="https://integrate.api.nvidia.com/v1",
+    )
+    with patch.object(
+        nvidia.chat_models,
+        "_build_clients",
+        return_value=(client, client),
+    ):
+        model = build_e02_nvidia_nim_model("offline-placeholder")
+    with patch.object(experiments, "run_live_demo", return_value={}) as run:
+        assert run_e02_nvidia_single_object(model, live_authorized=False) == {}
+
+    assert run.call_args.args[0] is model
+    kwargs = run.call_args.kwargs
+    assert kwargs["sampling_enabled"] is False
+    assert kwargs["live_authorized"] is False
+    assert kwargs["objects"] == [{"key": "sales", "fqn": "sales"}]
+    assert kwargs["fail_fast"] is True
+    assert kwargs["relations_enabled"] is False
+    assert kwargs["max_adapter_invocations"] == 8
+    assert kwargs["configured_max_output_tokens"] == 512
+    assert model.max_tokens == 512
+    assert type(model)._poc_e02_strict_schema_adapter is True
+
+
+def test_e02_nvidia_runner_rejects_an_unexpected_model_before_run() -> None:
+    class WrongModel:
+        model = "some/other-model"
+
+    with pytest.raises(ValueError, match="configured strict-schema NVIDIA model"):
+        run_e02_nvidia_single_object(WrongModel())
+
+    class UnboundedNvidiaModel:
+        model = E02_NVIDIA_NIM_MODEL_ID
+        max_tokens = 4096
+
+    with pytest.raises(ValueError, match="512-token cap"):
+        run_e02_nvidia_single_object(UnboundedNvidiaModel())
+
+
 def test_chat_openrouter_e02_limits_construct_and_bind_offline() -> None:
     openrouter = pytest.importorskip("langchain_openrouter")
     openrouter_sdk = pytest.importorskip("openrouter")
@@ -221,6 +300,7 @@ def test_nvidia_nim_factory_uses_strict_schema_once_and_no_telemetry() -> None:
     assert model.model == E02_NVIDIA_NIM_MODEL_ID
     assert model.temperature == 0
     assert model.max_tokens == 512
+    assert type(model)._poc_e02_strict_schema_adapter is True
     assert model.model_kwargs["reasoning_effort"] == "none"
     assert model.usage_telemetry_enabled is False
     assert "offline-placeholder" not in repr(model)

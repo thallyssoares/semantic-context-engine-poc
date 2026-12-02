@@ -8,9 +8,9 @@ import re
 import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import PackageNotFoundError, distribution, version
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from semantic_context_engine import (
     DeterministicFakeLLM,
@@ -20,7 +20,7 @@ from semantic_context_engine.errors import ProviderPermanentError
 
 from sce_poc.compile_catalog import CatalogSession
 from sce_poc.database import OBJECTS, compute_ground_truth
-from sce_poc.evaluation import load_ground_truth, run_full_evaluation
+from sce_poc.evaluation import evaluate_catalog, load_ground_truth, run_full_evaluation
 
 # Pinned SCE 0.3.0 currently has at most four generation stages per object
 # (taxonomy, families, synthesis, one grain correction), two attempts per
@@ -33,6 +33,10 @@ LIVE_MAX_MODEL_TIMEOUT_SECONDS = 30.0
 LIVE_MAX_MODEL_RUN_SECONDS = 300.0
 E02_OPENROUTER_MODEL_ID = "particle-ai/particle-1:free"
 E02_NVIDIA_NIM_MODEL_ID = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT = "2a2d0131cebaf3efdaa2821eec67a9839cfe4afe"
+E02_NVIDIA_SINGLE_OBJECT_KEY = "sales"
+E02_NVIDIA_SINGLE_OBJECT_MAX_ADAPTER_INVOCATIONS = 8
+E02_NVIDIA_MAX_OUTPUT_TOKENS = 512
 E02_FREE_REQUEST_INTERVAL_SECONDS = 3.1
 _SAFE_ERROR_CATEGORIES = {
     "http_4xx",
@@ -108,9 +112,14 @@ class _PocLangChainAdapter:
 
 class _RunInvocationBudget:
     def __init__(
-        self, maximum: int, *, minimum_invocation_interval_seconds: float = 0.0
+        self,
+        maximum: int,
+        *,
+        object_count: int = len(OBJECTS),
+        minimum_invocation_interval_seconds: float = 0.0,
     ) -> None:
         self.maximum = maximum
+        self.object_count = object_count
         self.minimum_invocation_interval_seconds = max(
             0.0, minimum_invocation_interval_seconds
         )
@@ -211,7 +220,7 @@ class _RunInvocationBudget:
             "max_sce_adapter_invocations": self.maximum,
             "used_sce_adapter_invocations": self.used,
             "remaining_sce_adapter_invocations": self.maximum - self.used,
-            "object_count": len(OBJECTS),
+            "object_count": self.object_count,
             "max_sce_attempts_per_stage": SCE_MAX_ATTEMPTS_PER_STAGE,
             "max_input_payload_bytes_per_invocation": LIVE_MAX_INPUT_PAYLOAD_BYTES,
             "max_accepted_output_payload_bytes_per_invocation": LIVE_MAX_OUTPUT_PAYLOAD_BYTES,
@@ -483,6 +492,7 @@ def build_e02_nvidia_nim_model(api_key: str) -> Any:
     class _SingleRequestStrictChatNVIDIA(ChatNVIDIA):
         """Adapt SCE include_raw contract without ChatNVIDIA fallback requests."""
 
+        _poc_e02_strict_schema_adapter: ClassVar[bool] = True
         _poc_last_safe_failure: dict[str, Any] | None = PrivateAttr(default=None)
         _poc_request_lock: Any = PrivateAttr(default_factory=Lock)
 
@@ -603,9 +613,10 @@ def build_e02_nvidia_nim_model(api_key: str) -> Any:
 
 
 def _is_deterministic_fake(model: Any) -> bool:
-    return getattr(model, "provider_name", None) == "fake" or str(
-        getattr(model, "model_name", "")
-    ).startswith("deterministic-fake")
+    model_name = getattr(model, "model_name", None) or getattr(model, "model", "")
+    return getattr(model, "provider_name", None) == "fake" or (
+        type(model_name) is str and model_name.startswith("deterministic-fake")
+    )
 
 
 def _model_evidence(model: Any) -> dict[str, Any] | None:
@@ -654,6 +665,64 @@ def _dataset_digest() -> str:
     return digest.hexdigest()
 
 
+def _installed_sce_commit() -> str:
+    """Return installed SCE VCS commit metadata, never infer from its version."""
+    try:
+        direct_url = distribution("semantic-context-engine").read_text(
+            "direct_url.json"
+        )
+        if not direct_url:
+            return "unknown"
+        metadata = json.loads(direct_url)
+    except (PackageNotFoundError, json.JSONDecodeError, OSError):
+        return "unknown"
+    vcs_info = metadata.get("vcs_info") if isinstance(metadata, dict) else None
+    commit = vcs_info.get("commit_id") if isinstance(vcs_info, dict) else None
+    return (
+        commit
+        if type(commit) is str and re.fullmatch(r"[a-f0-9]{40}", commit)
+        else "unknown"
+    )
+
+
+def _truth_for_object_scope(
+    truth: dict[str, Any], object_keys: list[str]
+) -> dict[str, Any]:
+    """Limit catalog-quality checks to the objects compiled in this run."""
+    scoped = dict(truth)
+    selected = set(object_keys)
+    for field in (
+        "object_columns",
+        "expected_grains",
+        "expected_time_columns",
+        "expected_column_roles",
+        "expected_formulas",
+        "expected_hierarchies",
+        "expected_human_overrides",
+    ):
+        value = truth.get(field)
+        if isinstance(value, dict):
+            scoped[field] = {
+                key: item for key, item in value.items() if key in selected
+            }
+    for field in (
+        "expected_safe_relationships",
+        "expected_unsafe_relationships",
+        "expected_negative_relationships",
+    ):
+        rows = truth.get(field)
+        if isinstance(rows, list):
+            scoped[field] = [
+                row
+                for row in rows
+                if isinstance(row, (list, tuple))
+                and len(row) >= 2
+                and row[0] in selected
+                and row[1] in selected
+            ]
+    return scoped
+
+
 def _capture(
     session: CatalogSession,
     report: dict[str, Any],
@@ -666,6 +735,10 @@ def _capture(
     elapsed_seconds: float | None = None,
     overrides_applied: bool = False,
     request_budget: dict[str, Any] | None = None,
+    object_scope: list[str] | None = None,
+    fail_fast: bool = False,
+    relations_enabled: bool = True,
+    configured_max_output_tokens: int | None = None,
 ) -> dict[str, Any]:
     out = _artifact_dir(experiment_id, root)
     sql_actual = compute_ground_truth(session.connection)
@@ -673,14 +746,25 @@ def _capture(
     semantic = session.semantic_catalog()
     # E08: close the DuckDB connection before any runtime call.
     runtime = session.runtime(close_database=True)
+    truth = load_ground_truth()
+    evaluation_report = report if relations_enabled else None
     evaluation = run_full_evaluation(
         sql_actual,
         structural,
         semantic,
-        load_ground_truth(),
-        report=report,
+        truth,
+        report=evaluation_report,
         overrides_applied=overrides_applied,
     )
+    scope_keys = object_scope or [item["key"] for item in OBJECTS]
+    if set(scope_keys) != {item["key"] for item in OBJECTS}:
+        evaluation["catalog_evaluation"] = evaluate_catalog(
+            structural,
+            semantic,
+            _truth_for_object_scope(truth, scope_keys),
+            evaluation_report,
+            overrides_applied=overrides_applied,
+        )
     try:
         sce_version = version("semantic-context-engine")
     except PackageNotFoundError:
@@ -689,9 +773,13 @@ def _capture(
         "experiment_id": experiment_id,
         "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
         "sce_version": sce_version,
-        "sce_commit": "52bef8ad2e00f1730b0b6d13c812005252a6dc73",
+        "sce_commit": _installed_sce_commit(),
+        "object_scope": scope_keys,
+        "fail_fast": fail_fast,
+        "relations_enabled": relations_enabled,
+        "configured_max_output_tokens": configured_max_output_tokens,
         "provider_model": model if isinstance(model, dict) else _model_evidence(model),
-        "dataset_revision": load_ground_truth().get("dataset_revision"),
+        "dataset_revision": truth.get("dataset_revision"),
         "dataset_sha256": _dataset_digest(),
         "sampling_enabled": sampling,
         "profiling_enabled": profiling,
@@ -747,6 +835,10 @@ def run_live_demo(
     experiment_id: str = "e02-metadata-only-live",
     comparison_label: str | None = None,
     max_adapter_invocations: int = LIVE_MAX_ADAPTER_INVOCATIONS,
+    objects: list[dict[str, str]] | None = None,
+    fail_fast: bool = False,
+    relations_enabled: bool = True,
+    configured_max_output_tokens: int | None = None,
     root: Path | None = None,
 ) -> dict[str, Any]:
     """Run against caller-owned, pre-instantiated model(s); no factory or env routing."""
@@ -765,12 +857,41 @@ def run_live_demo(
             "max_adapter_invocations must be an integer from 1 to "
             f"{LIVE_MAX_ADAPTER_INVOCATIONS}"
         )
+    if type(fail_fast) is not bool or type(relations_enabled) is not bool:
+        raise ValueError("fail_fast and relations_enabled must be booleans")
+    if configured_max_output_tokens is not None and (
+        isinstance(configured_max_output_tokens, bool)
+        or not isinstance(configured_max_output_tokens, int)
+        or not 1 <= configured_max_output_tokens <= 8192
+    ):
+        raise ValueError(
+            "configured_max_output_tokens must be an integer from 1 to 8192"
+        )
+    canonical_objects = {item["key"]: dict(item) for item in OBJECTS}
+    selected_objects = (
+        [dict(item) for item in OBJECTS]
+        if objects is None
+        else [dict(item) for item in objects]
+    )
+    selected_keys: list[str] = []
+    for item in selected_objects:
+        key = item.get("key")
+        if type(key) is not str or canonical_objects.get(key) != item:
+            raise ValueError(
+                "objects must be a non-empty subset of the canonical synthetic fixture"
+            )
+        selected_keys.append(key)
+    if not selected_objects or len(set(selected_keys)) != len(selected_objects):
+        raise ValueError(
+            "objects must be a non-empty subset of the canonical synthetic fixture"
+        )
     selected_llm = _safe_model(llm)
     selected_enrichment = _safe_model(enrichment_llm)
     selected_relations = _safe_model(relations_llm)
     raw_models = (selected_llm, selected_enrichment, selected_relations)
     invocation_budget = _RunInvocationBudget(
         max_adapter_invocations,
+        object_count=len(selected_objects),
         minimum_invocation_interval_seconds=_minimum_interval_for_models(raw_models),
     )
     selected_llm = (
@@ -805,10 +926,15 @@ def run_live_demo(
         enrichment_llm=selected_enrichment,
         relations_llm=selected_relations,
         sampling_enabled=sampling_enabled,
+        objects=selected_objects,
     )
     started = time.perf_counter()
     try:
-        report = session.sync(enrich=True, relations=True)
+        report = session.sync(
+            enrich=True,
+            relations=relations_enabled,
+            fail_fast=fail_fast,
+        )
         # If both layers share one adapter, record it once; otherwise retain
         # separate route identities without claiming provider transport counts.
         model_evidence = {
@@ -826,6 +952,10 @@ def run_live_demo(
             sampling=sampling_enabled,
             elapsed_seconds=time.perf_counter() - started,
             request_budget=invocation_budget.evidence(),
+            object_scope=[item["key"] for item in selected_objects],
+            fail_fast=fail_fast,
+            relations_enabled=relations_enabled,
+            configured_max_output_tokens=configured_max_output_tokens,
         )
         result["request_budget"] = invocation_budget.evidence()
         result["live_provider_executed"] = any(
@@ -835,6 +965,52 @@ def run_live_demo(
         return result
     finally:
         session.close()
+
+
+def run_e02_nvidia_single_object(
+    model: Any,
+    *,
+    live_authorized: bool = False,
+    root: Path | None = None,
+) -> dict[str, Any]:
+    """Prepare E02's one-object NVIDIA diagnostic; never constructs or invokes a provider.
+
+    A live caller must inject the model from ``build_e02_nvidia_nim_model`` and
+    separately obtain maintainer authorization. Deterministic fakes are allowed
+    for offline verification.
+    """
+    if model is None:
+        raise ValueError(
+            "an already-instantiated NVIDIA model or deterministic fake is required"
+        )
+    if not _is_deterministic_fake(model):
+        model_id = getattr(model, "model", None) or getattr(model, "model_name", None)
+        if (
+            model_id != E02_NVIDIA_NIM_MODEL_ID
+            or getattr(model, "max_tokens", None) != E02_NVIDIA_MAX_OUTPUT_TOKENS
+            or getattr(type(model), "_poc_e02_strict_schema_adapter", False) is not True
+        ):
+            raise ValueError(
+                "E02 requires the configured strict-schema NVIDIA model with a 512-token cap"
+            )
+        if _installed_sce_commit() != E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT:
+            raise RuntimeError("E02 requires the exact pinned SCE diagnostic commit")
+    sales = next(
+        item for item in OBJECTS if item["key"] == E02_NVIDIA_SINGLE_OBJECT_KEY
+    )
+    return run_live_demo(
+        model,
+        sampling_enabled=False,
+        live_authorized=live_authorized,
+        namespace="e02_nvidia_single_object",
+        experiment_id="e02-nvidia-single-object",
+        max_adapter_invocations=E02_NVIDIA_SINGLE_OBJECT_MAX_ADAPTER_INVOCATIONS,
+        objects=[dict(sales)],
+        fail_fast=True,
+        relations_enabled=False,
+        configured_max_output_tokens=E02_NVIDIA_MAX_OUTPUT_TOKENS,
+        root=root,
+    )
 
 
 def experiment_e02_deterministic_fake(root: Path | None = None) -> dict[str, Any]:
