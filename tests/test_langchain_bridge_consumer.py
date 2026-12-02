@@ -245,7 +245,23 @@ def test_nvidia_nim_factory_uses_strict_schema_once_and_no_telemetry() -> None:
     assert result == {"parsed": {"ok": True}, "raw": None, "parsing_error": None}
 
 
-def test_nvidia_nim_structured_adapter_stops_on_single_safe_error(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("failure_mode", "expected_category", "expected_status"),
+    [
+        ("http_401", "http_4xx", 401),
+        ("http_429", "rate_limited", 429),
+        ("http_503", "http_5xx", 503),
+        ("timeout", "model_timeout", None),
+        ("requests_timeout", "model_timeout", None),
+        ("parse", "response_parse_error", None),
+        ("schema", "schema_validation_error", None),
+        ("generic", "transport_or_model_error", None),
+        ("stale_http", "transport_or_model_error", None),
+    ],
+)
+def test_nvidia_nim_diagnostics_classify_without_leaking(
+    tmp_path, failure_mode: str, expected_category: str, expected_status: int | None
+) -> None:
     nvidia = pytest.importorskip("langchain_nvidia_ai_endpoints")
     from types import SimpleNamespace
 
@@ -254,6 +270,7 @@ def test_nvidia_nim_structured_adapter_stops_on_single_safe_error(tmp_path) -> N
     client = SimpleNamespace(
         mdl_name=E02_NVIDIA_NIM_MODEL_ID,
         base_url="https://integrate.api.nvidia.com/v1",
+        last_response=None,
     )
     with patch.object(
         nvidia.chat_models,
@@ -261,27 +278,38 @@ def test_nvidia_nim_structured_adapter_stops_on_single_safe_error(tmp_path) -> N
         return_value=(client, client),
     ):
         model = build_e02_nvidia_nim_model("offline-placeholder")
+    if failure_mode == "stale_http":
+        client.last_response = SimpleNamespace(status_code=503)
 
-    marker = "SYNTHETIC_NVIDIA_ERROR_BODY_SECRET"
+    marker = f"SYNTHETIC_NVIDIA_{failure_mode.upper()}_SECRET"
 
-    class SyntheticHTTPError(Exception):
-        def __init__(self) -> None:
-            super().__init__(marker)
-            self.body = {"error": marker}
-            self.headers = {"authorization": marker}
+    def invoke(_input):
+        if failure_mode.startswith("http_"):
+            client.last_response = SimpleNamespace(
+                status_code=int(failure_mode.split("_")[1])
+            )
+            raise RuntimeError(marker)
+        if failure_mode == "timeout":
+            raise TimeoutError(marker)
+        if failure_mode == "requests_timeout":
+            from requests.exceptions import ReadTimeout
 
-    def fail(_input):
-        raise SyntheticHTTPError()
+            raise ReadTimeout(marker)
+        if failure_mode == "parse":
+            return AIMessage(content=marker)
+        if failure_mode == "schema":
+            return AIMessage(content="{}")
+        raise RuntimeError(marker)
 
     with patch.object(
-        type(model), "bind", autospec=True, return_value=RunnableLambda(fail)
+        type(model), "bind", autospec=True, return_value=RunnableLambda(invoke)
     ) as bind:
         result = run_live_demo(
             model,
             sampling_enabled=False,
             live_authorized=True,
             namespace="poc_test_nvidia_error",
-            experiment_id="nvidia-error-redaction",
+            experiment_id=f"nvidia-{failure_mode}-redaction",
             root=tmp_path,
         )
     bind.assert_called_once()
@@ -291,15 +319,65 @@ def test_nvidia_nim_structured_adapter_stops_on_single_safe_error(tmp_path) -> N
     assert len(failures) == 1
     assert failures[0]["stage"] == "taxonomy"
     assert failures[0]["adapter_invocation_ordinal"] == 1
-    assert failures[0]["category"] == "transport_or_model_error"
-    assert "http_status" not in failures[0]
+    assert failures[0]["category"] == expected_category
+    if expected_status is None:
+        assert "http_status" not in failures[0]
+    else:
+        assert failures[0]["http_status"] == expected_status
     assert isinstance(failures[0]["adapter_duration_seconds"], float)
     serialized_artifacts = "".join(
         path.read_text(encoding="utf-8")
-        for path in (tmp_path / "nvidia-error-redaction").glob("*.json")
+        for path in (tmp_path / f"nvidia-{failure_mode}-redaction").glob("*.json")
     )
     assert marker not in serialized_artifacts
-    assert "SyntheticHTTPError" not in serialized_artifacts
+    assert "RuntimeError" not in serialized_artifacts
+
+
+def test_nvidia_sdk_http_exception_status_is_captured_without_network(
+    tmp_path,
+) -> None:
+    pytest.importorskip("langchain_nvidia_ai_endpoints")
+    import requests
+
+    model = build_e02_nvidia_nim_model("offline-placeholder")
+    marker = "SYNTHETIC_NVIDIA_SDK_ERROR_BODY_SECRET"
+
+    class SyntheticResponse:
+        def __init__(self) -> None:
+            self.status_code = 404
+            self.headers = {"authorization": marker}
+
+        def raise_for_status(self) -> None:
+            raise requests.HTTPError(marker)
+
+        def json(self) -> dict[str, str]:
+            return {"error": marker}
+
+    class SyntheticSession:
+        def post(self, **kwargs):
+            assert kwargs["timeout"] == 30
+            return SyntheticResponse()
+
+    model._client.get_session_fn = SyntheticSession
+    result = run_live_demo(
+        model,
+        sampling_enabled=False,
+        live_authorized=True,
+        namespace="poc_test_nvidia_sdk_http_error",
+        experiment_id="nvidia-sdk-http-error-redaction",
+        root=tmp_path,
+    )
+
+    failure = result["request_budget"]["safe_adapter_failures"][0]
+    assert failure["category"] == "http_4xx"
+    assert failure["http_status"] == 404
+    assert result["request_budget"]["used_sce_adapter_invocations"] == 1
+    assert result["request_budget"]["aborted_after_adapter_error"] is True
+    artifact_text = "".join(
+        path.read_text(encoding="utf-8")
+        for path in (tmp_path / "nvidia-sdk-http-error-redaction").glob("*.json")
+    )
+    assert marker not in artifact_text
 
 
 @pytest.mark.parametrize(

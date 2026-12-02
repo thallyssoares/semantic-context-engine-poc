@@ -39,6 +39,9 @@ _SAFE_ERROR_CATEGORIES = {
     "http_5xx",
     "http_other",
     "rate_limited",
+    "model_timeout",
+    "response_parse_error",
+    "schema_validation_error",
     "transport_or_model_error",
 }
 _SAFE_STAGES = {"taxonomy", "families", "synthesis", "grain_correction", "relations"}
@@ -469,14 +472,19 @@ def build_e02_nvidia_nim_model(api_key: str) -> Any:
         raise RuntimeError(
             "Install the PoC NVIDIA extra to build the NVIDIA NIM model"
         ) from exc
+    from threading import Lock
+
+    from langchain_core.exceptions import OutputParserException
     from langchain_core.output_parsers import JsonOutputParser
     from langchain_core.runnables import RunnableLambda
-    from pydantic import PrivateAttr
+    from pydantic import PrivateAttr, ValidationError
+    from requests.exceptions import Timeout as RequestsTimeout
 
     class _SingleRequestStrictChatNVIDIA(ChatNVIDIA):
         """Adapt SCE include_raw contract without ChatNVIDIA fallback requests."""
 
         _poc_last_safe_failure: dict[str, Any] | None = PrivateAttr(default=None)
+        _poc_request_lock: Any = PrivateAttr(default_factory=Lock)
 
         def with_structured_output(
             self,
@@ -490,7 +498,8 @@ def build_e02_nvidia_nim_model(api_key: str) -> Any:
             if type(include_raw) is not bool:
                 raise ValueError("include_raw must be a boolean")
             schema_factory = getattr(schema, "model_json_schema", None)
-            if not callable(schema_factory):
+            validator = getattr(schema, "model_validate", None)
+            if not callable(schema_factory) or not callable(validator):
                 raise TypeError("NVIDIA E02 requires an SCE Pydantic schema")
             schema_value = schema_factory()
             schema_name = getattr(schema, "__name__", "sce_response")
@@ -506,8 +515,12 @@ def build_e02_nvidia_nim_model(api_key: str) -> Any:
             )
             parser = JsonOutputParser()
 
-            def invoke_once(input: Any, config: Any = None) -> dict[str, Any]:
+            def invoke_once_under_lock(
+                input: Any, config: Any = None
+            ) -> dict[str, Any]:
                 self._poc_last_safe_failure = None
+                client = getattr(self, "_client", None)
+                previous_response = getattr(client, "last_response", None)
                 try:
                     message = (
                         bound.invoke(input)
@@ -515,18 +528,35 @@ def build_e02_nvidia_nim_model(api_key: str) -> Any:
                         else bound.invoke(input, config=config)
                     )
                     parsed = parser.invoke(message)
+                    validated = validator(parsed)
                     return {
-                        "parsed": parsed,
+                        "parsed": validated.model_dump(mode="python"),
                         "raw": None,
                         "parsing_error": None,
                     }
                 except Exception as exc:
+                    status = None
                     try:
-                        status = getattr(exc, "status_code", None)
-                    except Exception:  # noqa: BLE001 - exotic error properties are ignored.
+                        response = getattr(client, "last_response", None)
+                        if response is not previous_response:
+                            candidate_status = getattr(response, "status_code", None)
+                            if (
+                                type(candidate_status) is int
+                                and 400 <= candidate_status <= 599
+                            ):
+                                status = candidate_status
+                    except Exception:  # noqa: BLE001 - diagnostics never mask provider errors.
                         status = None
-                    if type(status) is not int or not 100 <= status <= 599:
-                        status = None
+                    if status is None:
+                        try:
+                            candidate_status = getattr(exc, "status_code", None)
+                        except Exception:  # noqa: BLE001 - omit exotic error properties.
+                            candidate_status = None
+                        if (
+                            type(candidate_status) is int
+                            and 400 <= candidate_status <= 599
+                        ):
+                            status = candidate_status
                     if status == 429:
                         category = "rate_limited"
                     elif status is not None and 400 <= status <= 499:
@@ -535,6 +565,12 @@ def build_e02_nvidia_nim_model(api_key: str) -> Any:
                         category = "http_5xx"
                     elif status is not None:
                         category = "http_other"
+                    elif isinstance(exc, (TimeoutError, RequestsTimeout)):
+                        category = "model_timeout"
+                    elif isinstance(exc, OutputParserException):
+                        category = "response_parse_error"
+                    elif isinstance(exc, ValidationError):
+                        category = "schema_validation_error"
                     else:
                         category = "transport_or_model_error"
                     self._poc_last_safe_failure = {
@@ -542,6 +578,13 @@ def build_e02_nvidia_nim_model(api_key: str) -> Any:
                         "http_status": status,
                     }
                     raise
+
+            def invoke_once(input: Any, config: Any = None) -> dict[str, Any]:
+                # The SDK's last_response is mutable client state. Serialize the
+                # call and status read so another SCE invocation cannot replace
+                # the response between the request and its safe classification.
+                with self._poc_request_lock:
+                    return invoke_once_under_lock(input, config)
 
             # One bound model invocation, one parser. No alternate format,
             # tool-call retry, or hidden second model invocation is attempted.
