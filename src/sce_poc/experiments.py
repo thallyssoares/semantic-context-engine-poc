@@ -7,7 +7,7 @@ import json
 import re
 import time
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, distribution, version
 from pathlib import Path
 from typing import Any, ClassVar
@@ -590,7 +590,19 @@ def _safe_relations_validation_details(
     return result
 
 
-def build_e02_nvidia_nim_model(api_key: str) -> Any:
+def _validate_nvidia_output_token_cap(max_output_tokens: int) -> int:
+    if (
+        isinstance(max_output_tokens, bool)
+        or not isinstance(max_output_tokens, int)
+        or not 1 <= max_output_tokens <= 8192
+    ):
+        raise ValueError("max_output_tokens must be an integer from 1 to 8192")
+    return max_output_tokens
+
+
+def build_e02_nvidia_nim_model(
+    api_key: str, *, max_output_tokens: int = E02_NVIDIA_MAX_OUTPUT_TOKENS
+) -> Any:
     """Build a bounded, single-inference NVIDIA NIM LangChain model offline.
 
     This factory never reads environment variables or invokes the provider. The
@@ -598,6 +610,7 @@ def build_e02_nvidia_nim_model(api_key: str) -> Any:
     """
     if not isinstance(api_key, str) or not api_key.strip():
         raise ValueError("a non-empty NVIDIA API key value is required")
+    output_token_cap = _validate_nvidia_output_token_cap(max_output_tokens)
     try:
         from langchain_nvidia_ai_endpoints import ChatNVIDIA
     except ModuleNotFoundError as exc:
@@ -737,7 +750,7 @@ def build_e02_nvidia_nim_model(api_key: str) -> Any:
         model=E02_NVIDIA_NIM_MODEL_ID,
         nvidia_api_key=api_key,
         temperature=0,
-        max_completion_tokens=512,
+        max_completion_tokens=output_token_cap,
         model_kwargs={"reasoning_effort": "none"},
         usage_telemetry_enabled=False,
         timeout=30,
@@ -903,7 +916,7 @@ def _capture(
         sce_version = "unknown"
     config = {
         "experiment_id": experiment_id,
-        "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+        "recorded_at_utc": datetime.now(UTC).isoformat(),
         "sce_version": sce_version,
         "sce_commit": _installed_sce_commit(),
         "object_scope": scope_keys,
@@ -1104,6 +1117,7 @@ def run_e02_nvidia_single_object(
     *,
     live_authorized: bool = False,
     root: Path | None = None,
+    max_output_tokens: int = E02_NVIDIA_MAX_OUTPUT_TOKENS,
 ) -> dict[str, Any]:
     """Prepare E02's one-object NVIDIA diagnostic; never constructs or invokes a provider.
 
@@ -1115,15 +1129,16 @@ def run_e02_nvidia_single_object(
         raise ValueError(
             "an already-instantiated NVIDIA model or deterministic fake is required"
         )
+    output_token_cap = _validate_nvidia_output_token_cap(max_output_tokens)
     if not _is_deterministic_fake(model):
         model_id = getattr(model, "model", None) or getattr(model, "model_name", None)
         if (
             model_id != E02_NVIDIA_NIM_MODEL_ID
-            or getattr(model, "max_tokens", None) != E02_NVIDIA_MAX_OUTPUT_TOKENS
+            or getattr(model, "max_tokens", None) != output_token_cap
             or getattr(type(model), "_poc_e02_strict_schema_adapter", False) is not True
         ):
             raise ValueError(
-                "E02 requires the configured strict-schema NVIDIA model with a 512-token cap"
+                f"E02 requires the configured strict-schema NVIDIA model with a {output_token_cap}-token cap"
             )
         if _installed_sce_commit() != E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT:
             raise RuntimeError("E02 requires the exact pinned SCE diagnostic commit")
@@ -1140,7 +1155,7 @@ def run_e02_nvidia_single_object(
         objects=[dict(sales)],
         fail_fast=True,
         relations_enabled=False,
-        configured_max_output_tokens=E02_NVIDIA_MAX_OUTPUT_TOKENS,
+        configured_max_output_tokens=output_token_cap,
         root=root,
     )
 
@@ -1150,6 +1165,7 @@ def run_e02_nvidia_full_fixture(
     *,
     live_authorized: bool = False,
     root: Path | None = None,
+    max_output_tokens: int = E02_NVIDIA_MAX_OUTPUT_TOKENS,
 ) -> dict[str, Any]:
     """Prepare the six-object, metadata-only NVIDIA comparison.
 
@@ -1161,15 +1177,16 @@ def run_e02_nvidia_full_fixture(
         raise ValueError(
             "an already-instantiated NVIDIA model or deterministic fake is required"
         )
+    output_token_cap = _validate_nvidia_output_token_cap(max_output_tokens)
     if not _is_deterministic_fake(model):
         model_id = getattr(model, "model", None) or getattr(model, "model_name", None)
         if (
             model_id != E02_NVIDIA_NIM_MODEL_ID
-            or getattr(model, "max_tokens", None) != E02_NVIDIA_MAX_OUTPUT_TOKENS
+            or getattr(model, "max_tokens", None) != output_token_cap
             or getattr(type(model), "_poc_e02_strict_schema_adapter", False) is not True
         ):
             raise ValueError(
-                "E02 requires the configured strict-schema NVIDIA model with a 512-token cap"
+                f"E02 requires the configured strict-schema NVIDIA model with a {output_token_cap}-token cap"
             )
         if _installed_sce_commit() != E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT:
             raise RuntimeError("E02 requires the exact pinned SCE diagnostic commit")
@@ -1183,7 +1200,7 @@ def run_e02_nvidia_full_fixture(
         objects=[dict(item) for item in OBJECTS],
         fail_fast=True,
         relations_enabled=True,
-        configured_max_output_tokens=E02_NVIDIA_MAX_OUTPUT_TOKENS,
+        configured_max_output_tokens=output_token_cap,
         root=root,
     )
 

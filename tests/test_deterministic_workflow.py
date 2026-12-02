@@ -176,7 +176,7 @@ def test_e01_publishes_and_runtime_works_after_source_close(tmp_path: Path) -> N
     relationship_checks = result["evaluation"]["catalog_evaluation"]["checks"]
     assert (
         relationship_checks["relationship_keys_direction_coverage_and_fanout"]["status"]
-        == "pass"
+        == "partial"
     )
     unsafe = relationship_checks["unsafe_aggregation_recommendations"]
     assert unsafe["status"] == "pass"
@@ -185,9 +185,10 @@ def test_e01_publishes_and_runtime_works_after_source_close(tmp_path: Path) -> N
         for candidate in unsafe["known_unsafe_candidates"]
     )
     confusion = relationship_checks["relationship_discovery_confusion"]
-    assert confusion["status"] == "pass"
-    assert confusion["true_positives"] == 5
+    assert confusion["status"] == "partial"
+    assert confusion["true_positives"] == 4
     assert confusion["false_negatives"] == 0
+    assert confusion["unresolved_expected_count"] == 1
     assert confusion["true_negatives"] == 1
     assert confusion["false_positives"] == 0
     assert (
@@ -196,6 +197,9 @@ def test_e01_publishes_and_runtime_works_after_source_close(tmp_path: Path) -> N
         ]
         == []
     )
+    assert relationship_checks["relationship_keys_direction_coverage_and_fanout"][
+        "unresolved_directional_metric_checks"
+    ]
     report_with_unreviewed = deepcopy(report)
     report_with_unreviewed["relations"]["items"].append(
         {
@@ -237,7 +241,10 @@ def test_fake_model_is_consumer_injected_and_proposals_are_not_verified(
         == "additive_measure"
     )
     assert checks["hierarchy_validity"]["status"] == "fail"
-    assert checks["relationship_discovery_confusion"]["status"] == "pass"
+    # The fake's candidates do not carry transformation evidence, so the
+    # evaluator must preserve uncertainty instead of claiming full coverage.
+    assert checks["relationship_discovery_confusion"]["status"] == "partial"
+    assert checks["relationship_discovery_confusion"]["unresolved_expected_count"] > 0
     formula = checks["formula_operands_and_aggregation_safety"]
     assert formula["status"] == "fail"
     assert formula["differences"]["sales.average_ticket"]["actual_operands"] == []
@@ -371,6 +378,55 @@ def test_e02_nvidia_full_fixture_prepares_all_objects_and_relations_offline(
     assert config["profiling_enabled"] is False
     assert config["configured_max_output_tokens"] == E02_NVIDIA_MAX_OUTPUT_TOKENS
     assert config["request_budget"]["max_sce_adapter_invocations"] == 50
+
+
+def test_e02_nvidia_full_fixture_allows_isolated_1024_token_comparison(
+    tmp_path: Path,
+) -> None:
+    configs = []
+    for label, token_cap in (("baseline-512", 512), ("candidate-1024", 1024)):
+        result = run_e02_nvidia_full_fixture(
+            DeterministicFakeLLM(),
+            root=tmp_path / label,
+            max_output_tokens=token_cap,
+        )
+        assert result["report"]["status"] == "published"
+        assert result["live_provider_executed"] is False
+        assert result["evaluation"]["sql_ground_truth"]["status"] == "pass"
+        configs.append(
+            json.loads(
+                (
+                    tmp_path
+                    / label
+                    / "e02-nvidia-six-object"
+                    / "experiment_config.json"
+                ).read_text()
+            )
+        )
+
+    baseline, candidate = configs
+    assert set(candidate["object_scope"]) == {item["key"] for item in OBJECTS}
+    assert baseline["configured_max_output_tokens"] == 512
+    assert candidate["configured_max_output_tokens"] == 1024
+    assert candidate["fail_fast"] is True
+    assert candidate["relations_enabled"] is True
+    assert candidate["sampling_enabled"] is False
+    assert candidate["profiling_enabled"] is False
+    assert candidate["request_budget"]["max_sce_adapter_invocations"] == 50
+
+    for config in configs:
+        config.pop("recorded_at_utc", None)
+        config.pop("elapsed_seconds", None)
+        config["request_budget"].pop("elapsed_model_run_wall_seconds", None)
+    assert {
+        key: value
+        for key, value in baseline.items()
+        if key != "configured_max_output_tokens"
+    } == {
+        key: value
+        for key, value in candidate.items()
+        if key != "configured_max_output_tokens"
+    }
 
 
 def test_e02_nvidia_single_object_stops_after_first_offline_model_error(
@@ -672,18 +728,32 @@ def test_relationship_evaluator_counts_known_false_positives_and_fanout_errors()
     truth = load_ground_truth()
     negative = truth["expected_negative_relationships"][0]
     safe_items = []
+    transforms_by_signature = {
+        (
+            item["source"],
+            item["target"],
+            tuple(item["source_keys"]),
+            tuple(item["target_keys"]),
+            item["type"],
+        ): item.get("transformations")
+        for item in truth["expected_relationship_metrics"]
+    }
     for index, safe in enumerate(truth["expected_safe_relationships"]):
-        safe_items.append(
-            {
-                "source": safe[0],
-                "target": safe[1],
-                "source_keys": safe[2],
-                "target_keys": safe[3],
-                "type": safe[4],
-                "verdict": "rejected" if index == 0 else "accepted",
-                "metrics": {},
-            }
+        item = {
+            "source": safe[0],
+            "target": safe[1],
+            "source_keys": safe[2],
+            "target_keys": safe[3],
+            "type": safe[4],
+            "verdict": "rejected" if index == 0 else "accepted",
+            "metrics": {},
+        }
+        transforms = transforms_by_signature.get(
+            (safe[0], safe[1], tuple(safe[2]), tuple(safe[3]), safe[4])
         )
+        if transforms is not None:
+            item["transformations"] = transforms
+        safe_items.append(item)
     report = {
         "relations": {
             "aggregate_queries": 2,
@@ -707,6 +777,160 @@ def test_relationship_evaluator_counts_known_false_positives_and_fanout_errors()
     assert confusion["false_negatives"] == 1
     assert confusion["false_positives"] == 1
     assert checks["relationship_keys_direction_coverage_and_fanout"]["status"] == "fail"
+
+
+def test_relationship_evaluator_does_not_count_budget_deferred_as_false_negative() -> (
+    None
+):
+    transformations = [
+        {"source_transform": "identity", "target_transform": "identity"},
+        {"source_transform": "identity", "target_transform": "identity"},
+        {"source_transform": "identity", "target_transform": "identity"},
+    ]
+    expected = [
+        "sales",
+        "daily_inventory",
+        ["store_id", "product_id", "day"],
+        ["store_id", "product_id", "day"],
+        "temporal",
+    ]
+    report = {
+        "relations": {
+            "pairs_deferred_budget": 1,
+            "items": [
+                {
+                    "source": expected[0],
+                    "target": expected[1],
+                    "source_keys": expected[2],
+                    "target_keys": expected[3],
+                    "type": expected[4],
+                    "transformations": transformations,
+                    "verdict": "not_checked",
+                    "served": False,
+                    "metrics": {},
+                }
+            ],
+        }
+    }
+    truth = {
+        "expected_safe_relationships": [expected],
+        "expected_unsafe_relationships": [],
+        "expected_negative_relationships": [],
+        "expected_relationship_metrics": [
+            {
+                "source": expected[0],
+                "target": expected[1],
+                "source_keys": expected[2],
+                "target_keys": expected[3],
+                "type": expected[4],
+                "transformations": transformations,
+                "verdict": "accepted",
+                "source_match_rate": 1.0,
+                "target_match_rate": 0.75,
+                "source_fanout": 1.0,
+                "target_fanout": 1.3333333333333333,
+            }
+        ],
+    }
+
+    checks = evaluate_relationships(report, truth)
+    confusion = checks["relationship_discovery_confusion"]
+    coverage = checks["relationship_keys_direction_coverage_and_fanout"]
+    assert confusion["status"] == "partial"
+    assert confusion["false_negatives"] == 0
+    assert confusion["unresolved_expected_count"] == 1
+    assert coverage["status"] == "partial"
+    assert coverage["directional_metric_differences"] == []
+    assert coverage["unresolved_directional_metric_checks"][0]["reason"] == (
+        "matching_candidate_not_checked_or_budget_deferred"
+    )
+
+    omitted_report = {"relations": {"pairs_deferred_budget": 1, "items": []}}
+    omitted_checks = evaluate_relationships(omitted_report, truth)
+    assert omitted_checks["relationship_discovery_confusion"]["false_negatives"] == 0
+    assert (
+        omitted_checks["relationship_discovery_confusion"]["unresolved_expected_count"]
+        == 1
+    )
+    assert (
+        omitted_checks["relationship_discovery_confusion"][
+            "definitive_false_negative_signatures"
+        ]
+        == []
+    )
+
+
+def test_relationship_evaluator_separates_type_mismatch_and_duplicate_mapping() -> None:
+    transformations = [
+        {"source_transform": "identity", "target_transform": "identity"},
+        {"source_transform": "identity", "target_transform": "identity"},
+        {"source_transform": "identity", "target_transform": "identity"},
+    ]
+    base = {
+        "source": "sales",
+        "target": "daily_inventory",
+        "source_keys": ["store_id", "product_id", "day"],
+        "target_keys": ["store_id", "product_id", "day"],
+        "transformations": transformations,
+        "metrics": {
+            "source_match_rate": 1.0,
+            "target_match_rate": 0.75,
+            "source_fanout": 1.0,
+            "target_fanout": 1.3333333333333333,
+        },
+    }
+    expected = [
+        "sales",
+        "daily_inventory",
+        base["source_keys"],
+        base["target_keys"],
+        "temporal",
+    ]
+    report = {
+        "relations": {
+            "pairs_deferred_budget": 1,
+            "items": [
+                {**base, "type": "temporal", "verdict": "not_checked"},
+                {**base, "type": "join", "verdict": "accepted"},
+                {
+                    **base,
+                    "type": "join",
+                    "verdict": "accepted",
+                    "candidate_id": "duplicate",
+                },
+            ],
+        }
+    }
+    truth = {
+        "expected_safe_relationships": [expected],
+        "expected_unsafe_relationships": [],
+        "expected_negative_relationships": [],
+        "expected_relationship_metrics": [
+            {
+                "source": expected[0],
+                "target": expected[1],
+                "source_keys": expected[2],
+                "target_keys": expected[3],
+                "type": expected[4],
+                "transformations": transformations,
+                "verdict": "accepted",
+                **base["metrics"],
+            }
+        ],
+    }
+
+    checks = evaluate_relationships(report, truth)
+    confusion = checks["relationship_discovery_confusion"]
+    coverage = checks["relationship_keys_direction_coverage_and_fanout"]
+    assert confusion["status"] == "partial"
+    assert confusion["true_positives"] == 0
+    assert confusion["false_negatives"] == 0
+    assert confusion["unresolved_expected_count"] == 1
+    assert coverage["directional_metric_differences"] == []
+    assert coverage["type_mismatch_candidates"][0]["semantic_equivalence"] == (
+        "not_asserted"
+    )
+    assert coverage["duplicate_exact_candidates"][0]["count"] == 2
 
 
 def test_profiling_and_sampling_are_wired_to_sce_policies(tmp_path: Path) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -342,6 +343,68 @@ def test_nvidia_nim_factory_uses_strict_schema_once_and_no_telemetry() -> None:
     assert request_format["json_schema"]["strict"] is True
     assert request_format["json_schema"]["schema"] == SmokeOutput.model_json_schema()
     assert result == {"parsed": {"ok": True}, "raw": None, "parsing_error": None}
+
+
+def test_nvidia_nim_factory_accepts_explicit_1024_token_cap_offline() -> None:
+    nvidia = pytest.importorskip("langchain_nvidia_ai_endpoints")
+    from types import SimpleNamespace
+
+    client = SimpleNamespace(
+        mdl_name=E02_NVIDIA_NIM_MODEL_ID,
+        base_url="https://integrate.api.nvidia.com/v1",
+    )
+    with patch.object(
+        nvidia.chat_models,
+        "_build_clients",
+        return_value=(client, client),
+    ) as client_factory:
+        model = build_e02_nvidia_nim_model(
+            "offline-placeholder", max_output_tokens=1024
+        )
+
+    assert client_factory.call_count == 1
+    assert model.model == E02_NVIDIA_NIM_MODEL_ID
+    assert model.max_tokens == 1024
+    assert model.temperature == 0
+    assert type(model)._poc_e02_strict_schema_adapter is True
+    assert model.usage_telemetry_enabled is False
+
+    from sce_poc import experiments
+
+    with (
+        patch.object(
+            experiments,
+            "_installed_sce_commit",
+            return_value=E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT,
+        ),
+        patch.object(experiments, "run_live_demo", return_value={}) as run,
+    ):
+        experiments.run_e02_nvidia_full_fixture(
+            model, max_output_tokens=1024, root=Path("isolated-1024")
+        )
+    kwargs = run.call_args.kwargs
+    assert run.call_args.args[0] is model
+    assert kwargs["objects"] == list(experiments.OBJECTS)
+    assert kwargs["sampling_enabled"] is False
+    assert kwargs["fail_fast"] is True
+    assert kwargs["relations_enabled"] is True
+    assert kwargs["configured_max_output_tokens"] == 1024
+    assert kwargs["max_adapter_invocations"] == 50
+    assert kwargs["root"] == Path("isolated-1024")
+
+    with pytest.raises(ValueError, match="512-token cap"):
+        experiments.run_e02_nvidia_full_fixture(model, max_output_tokens=512)
+
+
+@pytest.mark.parametrize("invalid_cap", [True, 0, -1, 8193, 1.5, "1024"])
+def test_nvidia_nim_factory_rejects_invalid_token_caps_before_import(
+    invalid_cap: object,
+) -> None:
+    with pytest.raises(ValueError, match="max_output_tokens must be an integer"):
+        build_e02_nvidia_nim_model(
+            "offline-placeholder",
+            max_output_tokens=invalid_cap,  # type: ignore[arg-type]
+        )
 
 
 @pytest.mark.parametrize(

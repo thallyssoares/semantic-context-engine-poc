@@ -64,6 +64,9 @@ expected_relationship_metrics:
     source_keys: [store_id, day]
     target_keys: [store_id, month]
     type: temporal
+    transformations:
+      - {source_transform: identity, target_transform: identity}
+      - {source_transform: month, target_transform: identity}
     verdict: accepted
     source_match_rate: 1.0
     target_match_rate: 1.0
@@ -74,6 +77,10 @@ expected_relationship_metrics:
     source_keys: [store_id, product_id, day]
     target_keys: [store_id, product_id, day]
     type: temporal
+    transformations:
+      - {source_transform: identity, target_transform: identity}
+      - {source_transform: identity, target_transform: identity}
+      - {source_transform: identity, target_transform: identity}
     verdict: accepted
     source_match_rate: 1.0
     target_match_rate: 0.75
@@ -84,6 +91,8 @@ expected_relationship_metrics:
     source_keys: [store_id]
     target_keys: [store_id]
     type: join
+    transformations:
+      - {source_transform: identity, target_transform: identity}
     verdict: accepted
     source_match_rate: 1.0
     target_match_rate: 1.0
@@ -94,6 +103,9 @@ expected_relationship_metrics:
     source_keys: [store_id, product_id]
     target_keys: [store_id, product_id]
     type: join
+    transformations:
+      - {source_transform: identity, target_transform: identity}
+      - {source_transform: identity, target_transform: identity}
     verdict: warning_many_to_many
     source_fanout: 1.5
     target_fanout: 1.5
