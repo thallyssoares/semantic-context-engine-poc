@@ -33,7 +33,15 @@ LIVE_MAX_MODEL_TIMEOUT_SECONDS = 30.0
 LIVE_MAX_MODEL_RUN_SECONDS = 300.0
 E02_OPENROUTER_MODEL_ID = "particle-ai/particle-1:free"
 E02_NVIDIA_NIM_MODEL_ID = "nvidia/nemotron-3.5-super-vl-120b-a12b"
-E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT = "37bc47966ec524c8f81dbe252a9a5f093093637d"
+E02_DIAGNOSTIC_SCE_COMMIT = "2a2d0131cebaf3efdaa2821eec67a9839cfe4afe"
+E02_ROLE_ENUM_SCE_COMMIT = "37bc47966ec524c8f81dbe252a9a5f093093637d"
+# Backwards-compatible name for the role-enumeration candidate used by earlier
+# PoC commits. New experiment records always capture the actual installed SHA.
+E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT = E02_ROLE_ENUM_SCE_COMMIT
+SUPPORTED_SCE_COMMITS = {
+    E02_DIAGNOSTIC_SCE_COMMIT,
+    E02_ROLE_ENUM_SCE_COMMIT,
+}
 E02_NVIDIA_SINGLE_OBJECT_KEY = "sales"
 E02_NVIDIA_SINGLE_OBJECT_MAX_ADAPTER_INVOCATIONS = 8
 E02_NVIDIA_MAX_OUTPUT_TOKENS = 512
@@ -830,6 +838,16 @@ def _installed_sce_commit() -> str:
     )
 
 
+def _require_supported_sce_commit() -> str:
+    commit = _installed_sce_commit()
+    if commit not in SUPPORTED_SCE_COMMITS:
+        raise RuntimeError(
+            "Install exactly one supported SCE revision with the "
+            "[sce-diagnostic] or [sce-role-enum] extra; refusing an unknown pin"
+        )
+    return commit
+
+
 def _truth_for_object_scope(
     truth: dict[str, Any], object_keys: list[str]
 ) -> dict[str, Any]:
@@ -860,10 +878,17 @@ def _truth_for_object_scope(
             scoped[field] = [
                 row
                 for row in rows
-                if isinstance(row, (list, tuple))
-                and len(row) >= 2
-                and row[0] in selected
-                and row[1] in selected
+                if (
+                    isinstance(row, dict)
+                    and row.get("source") in selected
+                    and row.get("target") in selected
+                )
+                or (
+                    isinstance(row, (list, tuple))
+                    and len(row) >= 2
+                    and row[0] in selected
+                    and row[1] in selected
+                )
             ]
     return scoped
 
@@ -885,6 +910,7 @@ def _capture(
     relations_enabled: bool = True,
     configured_max_output_tokens: int | None = None,
 ) -> dict[str, Any]:
+    sce_commit = _require_supported_sce_commit()
     out = _artifact_dir(experiment_id, root)
     sql_actual = compute_ground_truth(session.connection)
     structural = session.structural_snapshot()
@@ -918,7 +944,7 @@ def _capture(
         "experiment_id": experiment_id,
         "recorded_at_utc": datetime.now(UTC).isoformat(),
         "sce_version": sce_version,
-        "sce_commit": _installed_sce_commit(),
+        "sce_commit": sce_commit,
         "object_scope": scope_keys,
         "fail_fast": fail_fast,
         "relations_enabled": relations_enabled,
@@ -991,6 +1017,7 @@ def run_live_demo(
         raise ValueError(
             "Pass an already-instantiated StructuredLLM or LangChain BaseChatModel"
         )
+    _require_supported_sce_commit()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", experiment_id):
         raise ValueError("experiment_id must be a short path-safe identifier")
     if (
@@ -1140,8 +1167,10 @@ def run_e02_nvidia_single_object(
             raise ValueError(
                 f"E02 requires the configured strict-schema NVIDIA model with a {output_token_cap}-token cap"
             )
-        if _installed_sce_commit() != E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT:
-            raise RuntimeError("E02 requires the exact pinned SCE diagnostic commit")
+        if _installed_sce_commit() not in SUPPORTED_SCE_COMMITS:
+            raise RuntimeError(
+                "E02 requires an explicitly pinned diagnostic or role-enum SCE commit"
+            )
     sales = next(
         item for item in OBJECTS if item["key"] == E02_NVIDIA_SINGLE_OBJECT_KEY
     )
@@ -1188,8 +1217,10 @@ def run_e02_nvidia_full_fixture(
             raise ValueError(
                 f"E02 requires the configured strict-schema NVIDIA model with a {output_token_cap}-token cap"
             )
-        if _installed_sce_commit() != E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT:
-            raise RuntimeError("E02 requires the exact pinned SCE diagnostic commit")
+        if _installed_sce_commit() not in SUPPORTED_SCE_COMMITS:
+            raise RuntimeError(
+                "E02 requires an explicitly pinned diagnostic or role-enum SCE commit"
+            )
     return run_live_demo(
         model,
         sampling_enabled=False,

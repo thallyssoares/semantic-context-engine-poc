@@ -57,7 +57,14 @@ expected_unsafe_relationships:
   - [products, daily_inventory, [product_id], [product_id], join]
   - [monthly_targets, daily_inventory, [store_id], [store_id], join]
 expected_negative_relationships:
-  - [sales, monthly_targets, [product_id], [store_id], join]
+  - source: sales
+    target: monthly_targets
+    source_keys: [product_id]
+    target_keys: [store_id]
+    type: join
+    transformations:
+      - {source_transform: identity, target_transform: identity}
+    conditions: []
 expected_relationship_metrics:
   - source: sales
     target: monthly_targets

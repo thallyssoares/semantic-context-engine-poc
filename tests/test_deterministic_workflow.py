@@ -172,6 +172,13 @@ def test_e01_publishes_and_runtime_works_after_source_close(tmp_path: Path) -> N
         "daily_inventory",
     }
     assert len(result["runtime"]["object_details"]) == 2
+    experiment_config = json.loads(
+        (Path(result["artifacts"]) / "experiment_config.json").read_text()
+    )
+    assert experiment_config["sce_commit"] in {
+        "2a2d0131cebaf3efdaa2821eec67a9839cfe4afe",
+        "37bc47966ec524c8f81dbe252a9a5f093093637d",
+    }
     assert result["evaluation"]["sql_ground_truth"]["status"] == "pass"
     relationship_checks = result["evaluation"]["catalog_evaluation"]["checks"]
     assert (
@@ -186,9 +193,9 @@ def test_e01_publishes_and_runtime_works_after_source_close(tmp_path: Path) -> N
     )
     confusion = relationship_checks["relationship_discovery_confusion"]
     assert confusion["status"] == "partial"
-    assert confusion["true_positives"] == 4
+    assert confusion["true_positives"] == 1
     assert confusion["false_negatives"] == 0
-    assert confusion["unresolved_expected_count"] == 1
+    assert confusion["unresolved_expected_count"] == 4
     assert confusion["true_negatives"] == 1
     assert confusion["false_positives"] == 0
     assert (
@@ -757,14 +764,11 @@ def test_relationship_evaluator_counts_known_false_positives_and_fanout_errors()
     report = {
         "relations": {
             "aggregate_queries": 2,
+            "pairs_deferred_budget": 0,
             "items": safe_items
             + [
                 {
-                    "source": negative[0],
-                    "target": negative[1],
-                    "source_keys": negative[2],
-                    "target_keys": negative[3],
-                    "type": negative[4],
+                    **negative,
                     "verdict": "accepted",
                     "metrics": {"source_fanout": 2.0, "target_fanout": 1.0},
                 },
@@ -858,6 +862,36 @@ def test_relationship_evaluator_does_not_count_budget_deferred_as_false_negative
         ]
         == []
     )
+    unknown_budget_checks = evaluate_relationships({"relations": {"items": []}}, truth)[
+        "relationship_discovery_confusion"
+    ]
+    assert unknown_budget_checks["false_negatives"] == 0
+    assert unknown_budget_checks["unresolved_expected_count"] == 1
+
+    wrong_transform = {
+        "source": expected[0],
+        "target": expected[1],
+        "source_keys": expected[2],
+        "target_keys": expected[3],
+        "type": expected[4],
+        "transformations": [
+            {"source_transform": "lower", "target_transform": "identity"}
+        ],
+        "conditions": [],
+        "verdict": "rejected",
+        "metrics": {},
+    }
+    incomplete_candidate_checks = evaluate_relationships(
+        {
+            "relations": {
+                "pairs_deferred_budget": 1,
+                "items": [wrong_transform],
+            }
+        },
+        truth,
+    )["relationship_discovery_confusion"]
+    assert incomplete_candidate_checks["false_negatives"] == 0
+    assert incomplete_candidate_checks["unresolved_expected_count"] == 1
 
 
 def test_relationship_evaluator_separates_type_mismatch_and_duplicate_mapping() -> None:
@@ -931,6 +965,200 @@ def test_relationship_evaluator_separates_type_mismatch_and_duplicate_mapping() 
         "not_asserted"
     )
     assert coverage["duplicate_exact_candidates"][0]["count"] == 2
+
+
+def test_negative_relationships_separate_absence_rejection_and_deferred() -> None:
+    expected = {
+        "source": "sales",
+        "target": "monthly_targets",
+        "source_keys": ["product_id"],
+        "target_keys": ["store_id"],
+        "type": "join",
+        "transformations": [
+            {"source_transform": "identity", "target_transform": "identity"}
+        ],
+        "conditions": [{"source_column": "active", "operator": "eq", "value": False}],
+    }
+    truth = {
+        "expected_safe_relationships": [],
+        "expected_unsafe_relationships": [],
+        "expected_negative_relationships": [expected],
+        "expected_relationship_metrics": [],
+    }
+
+    deferred = evaluate_relationships(
+        {"relations": {"pairs_deferred_budget": 1, "items": []}}, truth
+    )["relationship_discovery_confusion"]
+    assert deferred["true_negatives"] == 0
+    assert deferred["unresolved_negative_count"] == 1
+
+    absent = evaluate_relationships(
+        {"relations": {"pairs_deferred_budget": 0, "items": []}}, truth
+    )["relationship_discovery_confusion"]
+    assert absent["true_negatives"] == 1
+    assert absent["negative_discovery_absences"]
+    assert absent["verified_negative_rejections"] == []
+
+    unknown_budget = evaluate_relationships({"relations": {"items": []}}, truth)[
+        "relationship_discovery_confusion"
+    ]
+    assert unknown_budget["true_negatives"] == 0
+    assert unknown_budget["unresolved_negative_count"] == 1
+
+    rejected = {
+        **expected,
+        "verdict": "rejected",
+    }
+    rejection = evaluate_relationships({"relations": {"items": [rejected]}}, truth)[
+        "relationship_discovery_confusion"
+    ]
+    assert rejection["true_negatives"] == 1
+    assert rejection["verified_negative_rejections"]
+    assert rejection["negative_discovery_absences"] == []
+
+    pending = {**rejected, "verdict": "not_checked"}
+    unresolved = evaluate_relationships({"relations": {"items": [pending]}}, truth)[
+        "relationship_discovery_confusion"
+    ]
+    assert unresolved["true_negatives"] == 0
+    assert unresolved["unresolved_negative_count"] == 1
+
+    unreviewed_identity = {
+        **expected,
+        "verdict": "accepted",
+    }
+    unreviewed_truth = {
+        **truth,
+        "expected_negative_relationships": [
+            ["sales", "monthly_targets", ["product_id"], ["store_id"], "join"]
+        ],
+    }
+    unreviewed = evaluate_relationships(
+        {
+            "relations": {
+                "pairs_deferred_budget": 0,
+                "items": [unreviewed_identity],
+            }
+        },
+        unreviewed_truth,
+    )["relationship_discovery_confusion"]
+    assert unreviewed["false_positives"] == 0
+    assert unreviewed["true_negatives"] == 0
+    assert unreviewed["unresolved_negative_count"] == 1
+
+
+def test_relationship_identity_includes_conditions_and_unsafe_checks_all_candidates() -> (
+    None
+):
+    signature = ["sales", "monthly_targets", ["store_id"], ["store_id"], "join"]
+    no_condition = {
+        "source": signature[0],
+        "target": signature[1],
+        "source_keys": signature[2],
+        "target_keys": signature[3],
+        "type": signature[4],
+        "transformations": [
+            {"source_transform": "identity", "target_transform": "identity"}
+        ],
+        "verdict": "accepted",
+        "conditions": [],
+        "aggregation_safety": {"status": "review_required"},
+        "metrics": {},
+    }
+    unsafe_with_condition = {
+        **no_condition,
+        "transformations": [
+            {"source_transform": "lower", "target_transform": "identity"}
+        ],
+        "conditions": [{"source_column": "channel", "operator": "eq", "value": "web"}],
+        "aggregation_safety": {
+            "status": "safe",
+            "recommended_preaggregation": True,
+        },
+    }
+    truth = {
+        "expected_safe_relationships": [],
+        "expected_unsafe_relationships": [signature],
+        "expected_negative_relationships": [],
+        "expected_relationship_metrics": [],
+    }
+    checks = evaluate_relationships(
+        {
+            "relations": {
+                "items": [unsafe_with_condition, no_condition, no_condition.copy()]
+            }
+        },
+        truth,
+    )
+    unsafe_check = checks["unsafe_aggregation_recommendations"]
+    assert unsafe_check["status"] == "fail"
+    assert len(unsafe_check["known_unsafe_candidates"]) == 3
+    assert len(unsafe_check["unsafe_recommendation_violations"]) == 1
+    duplicate_groups = checks["relationship_keys_direction_coverage_and_fanout"][
+        "duplicate_exact_candidates"
+    ]
+    assert len(duplicate_groups) == 1
+    assert duplicate_groups[0]["count"] == 2
+
+
+def test_multiple_candidates_do_not_overwrite_positive_or_negative_evidence() -> None:
+    transformations = [{"source_transform": "identity", "target_transform": "identity"}]
+    positive = {
+        "source": "sales",
+        "target": "stores",
+        "source_keys": ["store_id"],
+        "target_keys": ["store_id"],
+        "type": "join",
+        "transformations": transformations,
+        "conditions": [],
+        "metrics": {},
+    }
+    negative = {
+        "source": "sales",
+        "target": "monthly_targets",
+        "source_keys": ["product_id"],
+        "target_keys": ["store_id"],
+        "type": "join",
+        "transformations": transformations,
+        "conditions": [],
+        "metrics": {},
+    }
+    truth = {
+        "expected_safe_relationships": [
+            ["sales", "stores", ["store_id"], ["store_id"], "join"]
+        ],
+        "expected_unsafe_relationships": [],
+        "expected_negative_relationships": [
+            {
+                "source": "sales",
+                "target": "monthly_targets",
+                "source_keys": ["product_id"],
+                "target_keys": ["store_id"],
+                "type": "join",
+                "transformations": transformations,
+                "conditions": [],
+            }
+        ],
+        "expected_relationship_metrics": [{**positive, "verdict": "accepted"}],
+    }
+    report = {
+        "relations": {
+            "pairs_deferred_budget": 0,
+            "items": [
+                {**positive, "verdict": "accepted"},
+                {**positive, "verdict": "rejected"},
+                {**negative, "verdict": "accepted"},
+                {**negative, "verdict": "rejected"},
+            ],
+        }
+    }
+    confusion = evaluate_relationships(report, truth)[
+        "relationship_discovery_confusion"
+    ]
+    assert confusion["true_positives"] == 1
+    assert confusion["false_negatives"] == 0
+    assert confusion["false_positives"] == 1
+    assert confusion["true_negatives"] == 0
 
 
 def test_profiling_and_sampling_are_wired_to_sce_policies(tmp_path: Path) -> None:

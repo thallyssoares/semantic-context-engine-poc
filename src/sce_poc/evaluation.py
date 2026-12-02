@@ -360,10 +360,51 @@ def _relationship_signature(item: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _freeze_semantic_value(value: Any) -> Any:
+    """Normalize JSON-like relationship conditions for stable identity checks."""
+    if isinstance(value, dict):
+        return tuple(
+            (key, _freeze_semantic_value(item))
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_semantic_value(item) for item in value)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return repr(value)
+
+
+def _relationship_conditions(item: dict[str, Any]) -> Any:
+    frozen = _freeze_semantic_value(item.get("conditions") or [])
+    return tuple(sorted(frozen, key=repr)) if isinstance(frozen, tuple) else frozen
+
+
+def _relationship_identity(item: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        _relationship_signature(item),
+        _relationship_transformations(item),
+        _relationship_conditions(item),
+    )
+
+
 def _truth_signatures(rows: list[Any]) -> set[tuple[Any, ...]]:
     signatures = set()
     for row in rows:
-        if isinstance(row, (list, tuple)) and len(row) >= 5:
+        if isinstance(row, dict):
+            if all(
+                key in row
+                for key in ("source", "target", "source_keys", "target_keys", "type")
+            ):
+                signatures.add(
+                    (
+                        row["source"],
+                        row["target"],
+                        tuple(row["source_keys"]),
+                        tuple(row["target_keys"]),
+                        row["type"],
+                    )
+                )
+        elif isinstance(row, (list, tuple)) and len(row) >= 5:
             signatures.add((row[0], row[1], tuple(row[2]), tuple(row[3]), row[4]))
     return signatures
 
@@ -427,6 +468,24 @@ def _expected_transforms_by_signature(
     return result
 
 
+def _expected_conditions_by_signature(
+    truth: dict[str, Any],
+) -> dict[tuple[Any, ...], Any]:
+    result = {}
+    for expected in truth.get("expected_relationship_metrics", []):
+        if not isinstance(expected, dict):
+            continue
+        signature = (
+            expected.get("source"),
+            expected.get("target"),
+            tuple(expected.get("source_keys", [])),
+            tuple(expected.get("target_keys", [])),
+            expected.get("type"),
+        )
+        result[signature] = _relationship_conditions(expected)
+    return result
+
+
 def evaluate_relationships(
     report: dict[str, Any], truth: dict[str, Any]
 ) -> dict[str, Any]:
@@ -441,13 +500,28 @@ def evaluate_relationships(
     grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for item in candidates:
         grouped.setdefault(_relationship_signature(item), []).append(item)
-    # Keep the pre-existing last-candidate selection for the legacy summaries;
-    # grouped entries are retained separately for duplicate diagnostics.
-    by_signature = {signature: matches[-1] for signature, matches in grouped.items()}
     expected_transforms = _expected_transforms_by_signature(truth)
-    deferred_pairs = relation_report.get("pairs_deferred_budget", 0)
-    if type(deferred_pairs) is not int or deferred_pairs < 0:
-        deferred_pairs = 0
+    expected_conditions = _expected_conditions_by_signature(truth)
+    for row in truth.get("expected_negative_relationships", []):
+        if not isinstance(row, dict) or not all(
+            key in row
+            for key in ("source", "target", "source_keys", "target_keys", "type")
+        ):
+            continue
+        row_signature = (
+            row["source"],
+            row["target"],
+            tuple(row["source_keys"]),
+            tuple(row["target_keys"]),
+            row["type"],
+        )
+        if isinstance(row.get("transformations"), list):
+            expected_transforms[row_signature] = _relationship_transformations(row)
+        expected_conditions[row_signature] = _relationship_conditions(row)
+    deferred_pairs = relation_report.get("pairs_deferred_budget")
+    budget_completion_known = type(deferred_pairs) is int and deferred_pairs >= 0
+    if not budget_completion_known:
+        deferred_pairs = None
 
     missing: list[str] = []
     not_accepted: list[str] = []
@@ -471,6 +545,7 @@ def evaluate_relationships(
             if expected_transform is not None
             and _relationship_transformations(item) == expected_transform
         ]
+        expected_condition = expected_conditions.get(signature, ())
         exact_accepted = [
             item for item in exact_items if item.get("verdict") == "accepted"
         ]
@@ -479,27 +554,45 @@ def evaluate_relationships(
             for item in exact_items
             if item.get("verdict") == "not_checked"
             or item.get("state") in {"pending", "deferred", "not_checked"}
+            if _relationship_conditions(item) == expected_condition
+        ]
+        exact_identity_matches = [
+            item
+            for item in exact_items
+            if expected_transform is not None
+            and _transformation_match_status(item, expected_transform) == "match"
+            and _relationship_conditions(item) == expected_condition
         ]
         exact_transform_matches = [
-            item
-            for item in exact_accepted
-            if expected_transform is None
-            or _transformation_match_status(item, expected_transform) == "match"
+            item for item in exact_identity_matches if item.get("verdict") == "accepted"
         ]
         exact_transform_unknown = [
             item
             for item in exact_accepted
-            if _transformation_match_status(item, expected_transform) == "not_reported"
+            if expected_transform is not None
+            and _transformation_match_status(item, expected_transform) == "not_reported"
+            and _relationship_conditions(item) == expected_condition
+        ]
+        exact_transform_unreviewed = [
+            item
+            for item in exact_accepted
+            if expected_transform is None
+            and _relationship_conditions(item) == expected_condition
         ]
         exact_transform_mismatch = [
             item
             for item in exact_accepted
-            if _transformation_match_status(item, expected_transform) == "mismatch"
+            if (
+                _transformation_match_status(item, expected_transform) == "mismatch"
+                or _relationship_conditions(item) != expected_condition
+            )
         ]
         accepted_alternatives = [
             item
             for item in transform_matches
-            if item.get("verdict") == "accepted" and item.get("type") != signature[4]
+            if item.get("verdict") == "accepted"
+            and item.get("type") != signature[4]
+            and _relationship_conditions(item) == expected_condition
         ]
         if accepted_alternatives:
             type_mismatch_candidates.append(
@@ -524,6 +617,14 @@ def evaluate_relationships(
                     "reason": "accepted_exact_candidate_did_not_report_transformations",
                 }
             )
+        elif exact_transform_unreviewed:
+            unresolved_expected.append(
+                {
+                    "signature": repr(signature),
+                    "reason": "expected_transformations_not_specified_in_ground_truth",
+                    "matching_candidate_count": len(exact_transform_unreviewed),
+                }
+            )
         elif exact_not_checked:
             unresolved_expected.append(
                 {
@@ -542,12 +643,17 @@ def evaluate_relationships(
                     "reason": "accepted_candidate_matches_keys_and_transformations_but_type_differs",
                 }
             )
-        elif not exact_items and deferred_pairs:
+        elif not budget_completion_known or deferred_pairs:
             missing.append(repr(signature))
             unresolved_expected.append(
                 {
                     "signature": repr(signature),
-                    "reason": "candidate_not_reported_while_pairs_were_deferred_by_budget",
+                    "reason": (
+                        "candidate_evidence_incomplete_while_pairs_were_deferred_by_budget"
+                        if deferred_pairs
+                        else "budget_completion_not_reported"
+                    ),
+                    "matching_candidate_count": len(exact_items),
                 }
             )
         else:
@@ -569,6 +675,7 @@ def evaluate_relationships(
             {
                 "expected_signature": repr(signature),
                 "expected_transformations": expected_transform,
+                "expected_conditions": expected_condition,
                 "exact_type_candidates": [
                     {
                         "verdict": item.get("verdict"),
@@ -576,6 +683,9 @@ def evaluate_relationships(
                         "transformations_match_status": _transformation_match_status(
                             item, expected_transform
                         ),
+                        "conditions": _relationship_conditions(item),
+                        "conditions_match": _relationship_conditions(item)
+                        == expected_condition,
                     }
                     for item in exact_items
                 ],
@@ -587,6 +697,9 @@ def evaluate_relationships(
                         "transformations_match_status": _transformation_match_status(
                             item, expected_transform
                         ),
+                        "conditions": _relationship_conditions(item),
+                        "conditions_match": _relationship_conditions(item)
+                        == expected_condition,
                         "type_matches": item.get("type") == signature[4],
                         "semantic_equivalence": "not_asserted",
                     }
@@ -594,26 +707,84 @@ def evaluate_relationships(
                 ],
             }
         )
-    false_positives = sorted(
-        repr(signature)
-        for signature in negative_expected
-        if signature in by_signature
-        and by_signature[signature].get("verdict") == "accepted"
-    )
-    true_negatives = sum(
-        signature not in by_signature
-        or by_signature[signature].get("verdict") != "accepted"
-        for signature in negative_expected
-    )
+    false_positives: list[str] = []
+    verified_rejections: list[str] = []
+    discovery_absences: list[str] = []
+    unresolved_negative: list[dict[str, Any]] = []
+    negative_rows = {
+        (
+            row["source"],
+            row["target"],
+            tuple(row["source_keys"]),
+            tuple(row["target_keys"]),
+            row["type"],
+        ): row
+        for row in truth.get("expected_negative_relationships", [])
+        if isinstance(row, dict)
+        and all(
+            key in row
+            for key in ("source", "target", "source_keys", "target_keys", "type")
+        )
+    }
+    for signature in sorted(negative_expected, key=repr):
+        all_same_signature = grouped.get(signature, [])
+        expected_transform = expected_transforms.get(signature)
+        expected_condition = expected_conditions.get(signature, ())
+        matching = [
+            item
+            for item in all_same_signature
+            if expected_transform is not None
+            and _relationship_transformations(item) == expected_transform
+            and _relationship_conditions(item) == expected_condition
+        ]
+        accepted = [item for item in matching if item.get("verdict") == "accepted"]
+        if accepted:
+            false_positives.append(repr(signature))
+        elif not matching and (
+            not budget_completion_known
+            or deferred_pairs
+            or (
+                all_same_signature
+                and (signature in negative_rows or expected_transform is None)
+            )
+        ):
+            unresolved_negative.append(
+                {
+                    "signature": repr(signature),
+                    "reason": (
+                        "candidate_not_reported_while_pairs_were_deferred_by_budget"
+                        if deferred_pairs
+                        else "budget_completion_not_reported"
+                        if not budget_completion_known
+                        else "candidates_exist_but_expected_transform_or_condition_identity_was_not_found"
+                    ),
+                }
+            )
+        elif not matching:
+            discovery_absences.append(repr(signature))
+        elif all(
+            item.get("verdict") in {"rejected", "forbidden", "below_threshold"}
+            for item in matching
+        ):
+            verified_rejections.append(repr(signature))
+        else:
+            unresolved_negative.append(
+                {
+                    "signature": repr(signature),
+                    "reason": "candidate_evidence_incomplete_or_unrecognized",
+                }
+            )
+    true_negatives = len(verified_rejections) + len(discovery_absences)
     duplicate_mapping_groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for item in candidates:
-        duplicate_mapping_groups.setdefault(
-            (_relationship_signature(item), _relationship_transformations(item)), []
-        ).append(item)
+        duplicate_mapping_groups.setdefault(_relationship_identity(item), []).append(
+            item
+        )
     duplicate_exact_candidates = [
         {
             "signature": repr(signature[0]),
             "transformations": signature[1],
+            "conditions": signature[2],
             "count": len(matches),
             "verdicts": sorted(str(item.get("verdict")) for item in matches),
         }
@@ -626,36 +797,40 @@ def evaluate_relationships(
             "verdict": item.get("verdict"),
             "metrics": item.get("metrics", {}),
         }
-        for signature, item in by_signature.items()
+        for item in candidates
         if item.get("verdict") == "accepted"
-        and signature not in safe_expected
-        and signature not in unsafe_expected
-        and signature not in negative_expected
+        and _relationship_signature(item) not in safe_expected
+        and _relationship_signature(item) not in unsafe_expected
+        and _relationship_signature(item) not in negative_expected
     ]
     unsafe_details: list[dict[str, Any]] = []
     unsafe_violations = []
     for signature in unsafe_expected:
-        unsafe_item = by_signature.get(signature)
-        if unsafe_item is None:
+        unsafe_items = grouped.get(signature, [])
+        if not unsafe_items:
             unsafe_details.append(
                 {"signature": repr(signature), "status": "not_proposed"}
             )
             continue
-        safety = unsafe_item.get("aggregation_safety") or {}
-        metrics = unsafe_item.get("metrics", {})
-        unsafe_details.append(
-            {
-                "signature": repr(signature),
-                "verdict": unsafe_item.get("verdict"),
-                "target_fanout": metrics.get("target_fanout"),
-                "safety_status": safety.get("status"),
-                "recommended_preaggregation": safety.get("recommended_preaggregation"),
-            }
-        )
-        if safety.get("status") in {"safe", "verified"} or safety.get(
-            "recommended_preaggregation"
-        ):
-            unsafe_violations.append(repr(signature))
+        for unsafe_item in unsafe_items:
+            safety = unsafe_item.get("aggregation_safety") or {}
+            metrics = unsafe_item.get("metrics", {})
+            unsafe_details.append(
+                {
+                    "signature": repr(signature),
+                    "candidate_identity": repr(_relationship_identity(unsafe_item)),
+                    "verdict": unsafe_item.get("verdict"),
+                    "target_fanout": metrics.get("target_fanout"),
+                    "safety_status": safety.get("status"),
+                    "recommended_preaggregation": safety.get(
+                        "recommended_preaggregation"
+                    ),
+                }
+            )
+            if safety.get("status") in {"safe", "verified"} or safety.get(
+                "recommended_preaggregation"
+            ):
+                unsafe_violations.append(repr(_relationship_identity(unsafe_item)))
     fanout_differences: list[dict[str, Any]] = []
     unresolved_metric_checks: list[dict[str, Any]] = []
     for expected in truth.get("expected_relationship_metrics", []):
@@ -667,10 +842,12 @@ def evaluate_relationships(
             expected.get("type"),
         )
         expected_transform = expected_transforms.get(signature)
+        expected_condition = expected_conditions.get(signature, ())
         mapping_matches = [
             item
             for item in candidates
             if _relationship_key_signature(item) == signature[:4]
+            and _relationship_conditions(item) == expected_condition
             and expected_transform is not None
             and _relationship_transformations(item) == expected_transform
         ]
@@ -679,6 +856,7 @@ def evaluate_relationships(
                 item
                 for item in candidates
                 if _relationship_key_signature(item) == signature[:4]
+                and _relationship_conditions(item) == expected_condition
                 and item.get("type") == signature[4]
                 and _relationship_transformations(item) is None
             ]
@@ -788,11 +966,11 @@ def evaluate_relationships(
             "metrics": item.get("metrics", {}),
             "verdict": item.get("verdict"),
         }
-        for signature, item in by_signature.items()
+        for item in candidates
         if item.get("verdict") == "accepted"
-        and signature not in safe_expected
-        and signature not in unsafe_expected
-        and signature not in negative_expected
+        and _relationship_signature(item) not in safe_expected
+        and _relationship_signature(item) not in unsafe_expected
+        and _relationship_signature(item) not in negative_expected
     ]
     confusion_status = (
         "fail"
@@ -839,6 +1017,10 @@ def evaluate_relationships(
             "true_negatives": true_negatives,
             "false_positives": len(false_positives),
             "false_positive_signatures": false_positives,
+            "verified_negative_rejections": verified_rejections,
+            "negative_discovery_absences": discovery_absences,
+            "unresolved_negative_count": len(unresolved_negative),
+            "unresolved_negative_relationships": unresolved_negative,
             "unreviewed_accepted_candidates": unreviewed_accepted,
         },
         "unsafe_aggregation_recommendations": {
