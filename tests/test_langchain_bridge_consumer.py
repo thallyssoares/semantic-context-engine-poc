@@ -14,8 +14,12 @@ from langchain_core.runnables import RunnableLambda
 from pydantic import BaseModel, PrivateAttr
 
 from sce_poc.experiments import (
+    E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT,
     E02_NVIDIA_NIM_MODEL_ID,
     E02_OPENROUTER_MODEL_ID,
+    _BudgetedStructuredLLM,
+    _PocLangChainAdapter,
+    _RunInvocationBudget,
     build_e02_nvidia_nim_model,
     build_e02_openrouter_model,
     run_e02_nvidia_single_object,
@@ -40,6 +44,7 @@ _TIMES = {
 
 class FixtureBaseChatModel(BaseChatModel):
     model: str = "deterministic-fake-chat"
+    invalid_role: bool = False
     _calls: list[str] = PrivateAttr(default_factory=list)
 
     @property
@@ -75,6 +80,8 @@ class FixtureBaseChatModel(BaseChatModel):
                         )
                         else "dimension"
                     )
+                    if self.invalid_role and column == "average_ticket":
+                        role = "unsupported_role"
                     columns.append(
                         {
                             "name": column,
@@ -157,11 +164,23 @@ def test_e02_nvidia_prepared_runner_uses_one_real_basechat_fake_end_to_end(
     config = json.loads(
         (tmp_path / "e02-nvidia-single-object" / "experiment_config.json").read_text()
     )
+    assert config["sce_commit"] == E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT
     assert config["object_scope"] == ["sales"]
     assert config["fail_fast"] is True
     assert config["relations_enabled"] is False
     assert config["sampling_enabled"] is False
     assert config["configured_max_output_tokens"] == 512
+
+
+def test_e02_role_enum_candidate_fails_fast_on_unlisted_role(tmp_path) -> None:
+    model = FixtureBaseChatModel(invalid_role=True)
+    result = run_e02_nvidia_single_object(model, root=tmp_path)
+
+    assert result["report"]["status"] == "failed"
+    assert result["live_provider_executed"] is False
+    assert model._calls == ["sales:TaxonomyOutput", "sales:FamiliesOutput"]
+    assert result["request_budget"]["aborted_after_adapter_error"] is True
+    assert result["runtime"]["catalog_index"]["status"] == "unavailable"
 
 
 def test_e02_nvidia_runner_prepares_exact_model_configuration_without_invoking_it(
@@ -411,6 +430,90 @@ def test_nvidia_nim_diagnostics_classify_without_leaking(
     )
     assert marker not in serialized_artifacts
     assert "RuntimeError" not in serialized_artifacts
+
+
+def test_nvidia_relations_schema_diagnostic_is_allowlisted_and_value_free() -> None:
+    nvidia = pytest.importorskip("langchain_nvidia_ai_endpoints")
+    from types import SimpleNamespace
+
+    from langchain_core.runnables import RunnableLambda
+    from semantic_context_engine import LangChainStructuredLLM
+    from semantic_context_engine.enrichment import RelationsOutput
+    from semantic_context_engine.errors import ProviderPermanentError
+
+    client = SimpleNamespace(
+        mdl_name=E02_NVIDIA_NIM_MODEL_ID,
+        base_url="https://integrate.api.nvidia.com/v1",
+        last_response=None,
+    )
+    with patch.object(
+        nvidia.chat_models,
+        "_build_clients",
+        return_value=(client, client),
+    ):
+        model = build_e02_nvidia_nim_model("offline-placeholder")
+
+    marker = "SYNTHETIC_SAMPLED_RELATION_PRIVATE_VALUE"
+    malicious_response = {
+        "proposals": [
+            {
+                "source": [marker],
+                "target": "synthetic_target",
+                "source_keys": ["id"],
+                "target_keys": ["id"],
+                marker: marker,
+            }
+        ],
+        "annotations": marker,
+        marker: marker,
+    }
+    invalid_json = json.dumps(malicious_response)
+    with patch.object(
+        type(model),
+        "bind",
+        autospec=True,
+        return_value=RunnableLambda(
+            lambda _input: AIMessage(
+                content=invalid_json,
+                response_metadata={"finish_reason": "stop"},
+            )
+        ),
+    ) as bind:
+        budget = _RunInvocationBudget(maximum=1, object_count=6)
+        adapter = _PocLangChainAdapter(LangChainStructuredLLM(model), model)
+        bounded = _BudgetedStructuredLLM(adapter, budget)
+        with pytest.raises(ProviderPermanentError) as raised:
+            bounded.generate(
+                "relations",
+                {
+                    "system_prompt": "offline prompt with no sampled payload",
+                    "sampled_evidence_untrusted": marker,
+                },
+                RelationsOutput,
+                timeout_seconds=30,
+            )
+
+    bind.assert_called_once()
+    evidence = budget.evidence()
+    assert evidence["aborted_after_adapter_error"] is True
+    failure = evidence["safe_adapter_failures"][0]
+    assert failure["stage"] == "relations"
+    assert failure["category"] == "schema_validation_error"
+    assert failure["validation_error_count"] >= 3
+    assert failure["validation_error_types"] == [
+        "extra_forbidden",
+        "list_type",
+        "string_type",
+    ]
+    assert failure["validation_field_paths"] == [
+        "annotations",
+        "proposals.source",
+    ]
+    assert failure["finish_reason"] == "stop"
+    serialized = json.dumps(evidence) + str(raised.value)
+    assert marker not in serialized
+    assert marker not in str(raised.value)
+    assert "SYNTHETIC_SAMPLED" not in serialized
 
 
 def test_nvidia_sdk_http_exception_status_is_captured_without_network(

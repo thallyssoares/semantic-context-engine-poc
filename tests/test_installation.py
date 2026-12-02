@@ -22,7 +22,7 @@ def test_sce_is_external_and_pinned_dependency() -> None:
     )
     provenance = json.loads(direct_url)
     assert provenance["vcs_info"]["commit_id"] == (
-        "2a2d0131cebaf3efdaa2821eec67a9839cfe4afe"
+        "37bc47966ec524c8f81dbe252a9a5f093093637d"
     )
 
 

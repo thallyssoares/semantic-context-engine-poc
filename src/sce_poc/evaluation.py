@@ -215,6 +215,8 @@ def evaluate_catalog(
             checks["grain_and_temporal_columns"]["status"] = "fail"
 
         formula_differences: dict[str, Any] = {}
+        formula_failures: dict[str, Any] = {}
+        formula_uncertainties: dict[str, Any] = {}
         formula_evidence: dict[str, Any] = {}
         for object_key, expected_columns in truth.get("expected_formulas", {}).items():
             entity = entities.get(object_key)
@@ -251,20 +253,37 @@ def evaluate_catalog(
                     "expected_aggregation": expected_formula.get("aggregation"),
                     "aggregation_operator_recorded": False,
                 }
-                if (
-                    column.get("role") != "non_additive_measure"
-                    or not correct_operands
-                    or not approved_choice
-                ):
+                mismatch: dict[str, Any] = {}
+                if column.get("role") != "non_additive_measure":
+                    mismatch["actual_role"] = column.get("role")
+                if not correct_operands:
+                    mismatch["actual_operands"] = operands
+                uncertainty: dict[str, Any] = {}
+                if not approved_choice:
+                    uncertainty["choice_status"] = choice_status
+                uncertainty["aggregation_operator_recorded"] = False
+                if mismatch:
                     formula_differences[f"{object_key}.{column_name}"] = {
-                        "actual_role": column.get("role"),
-                        "actual_operands": operands,
+                        **mismatch,
                         "choice_status": choice_status,
                         "expected": expected_formula,
                     }
+                    formula_failures[f"{object_key}.{column_name}"] = mismatch
+                elif uncertainty:
+                    formula_uncertainties[f"{object_key}.{column_name}"] = uncertainty
+                    formula_differences[f"{object_key}.{column_name}"] = {
+                        **uncertainty,
+                        "expected": expected_formula,
+                    }
         checks["formula_operands_and_aggregation_safety"] = {
-            "status": "partial" if not formula_differences else "fail",
+            "status": "fail"
+            if formula_failures
+            else "partial"
+            if formula_uncertainties
+            else "pass",
             "differences": formula_differences,
+            "confirmed_mismatches": formula_failures,
+            "uncertainties": formula_uncertainties,
             "evidence": formula_evidence,
             "limitation": (
                 "the semantic artifact records selected operands but not the aggregation operator; "

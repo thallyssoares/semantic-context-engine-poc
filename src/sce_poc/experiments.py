@@ -33,7 +33,7 @@ LIVE_MAX_MODEL_TIMEOUT_SECONDS = 30.0
 LIVE_MAX_MODEL_RUN_SECONDS = 300.0
 E02_OPENROUTER_MODEL_ID = "particle-ai/particle-1:free"
 E02_NVIDIA_NIM_MODEL_ID = "nvidia/nemotron-3.5-super-vl-120b-a12b"
-E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT = "2a2d0131cebaf3efdaa2821eec67a9839cfe4afe"
+E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT = "37bc47966ec524c8f81dbe252a9a5f093093637d"
 E02_NVIDIA_SINGLE_OBJECT_KEY = "sales"
 E02_NVIDIA_SINGLE_OBJECT_MAX_ADAPTER_INVOCATIONS = 8
 E02_NVIDIA_MAX_OUTPUT_TOKENS = 512
@@ -49,9 +49,47 @@ _SAFE_ERROR_CATEGORIES = {
     "transport_or_model_error",
 }
 _SAFE_STAGES = {"taxonomy", "families", "synthesis", "grain_correction", "relations"}
+_SAFE_RELATIONS_ERROR_TYPES = {
+    "bool_type",
+    "dict_type",
+    "extra_forbidden",
+    "float_type",
+    "int_type",
+    "literal_error",
+    "list_type",
+    "missing",
+    "model_type",
+    "string_type",
+    "tuple_type",
+    "union_tag_invalid",
+    "union_tag_not_found",
+}
+_SAFE_RELATIONS_ERROR_PATHS = {
+    "proposals",
+    "proposals.source",
+    "proposals.target",
+    "proposals.source_keys",
+    "proposals.target_keys",
+    "proposals.transformations",
+    "proposals.transformations.source_transform",
+    "proposals.transformations.target_transform",
+    "proposals.transformations.source_path",
+    "proposals.transformations.target_path",
+    "proposals.conditions",
+    "proposals.conditions.side",
+    "proposals.conditions.column",
+    "proposals.conditions.operator",
+    "proposals.conditions.value",
+    "annotations",
+    "annotations.id",
+    "annotations.answers",
+    "annotations.caution",
+}
+_SAFE_FINISH_REASONS = {"stop", "length", "max_tokens", "max_output_tokens"}
 LIVE_MAX_ADAPTER_INVOCATIONS = (
     len(OBJECTS) * 4 * SCE_MAX_ATTEMPTS_PER_STAGE + 1 * SCE_MAX_ATTEMPTS_PER_STAGE
 )
+E02_NVIDIA_FULL_FIXTURE_MAX_ADAPTER_INVOCATIONS = LIVE_MAX_ADAPTER_INVOCATIONS
 
 
 class _PocLangChainAdapter:
@@ -213,6 +251,37 @@ class _RunInvocationBudget:
         }
         if status is not None:
             failure["http_status"] = status
+        if category == "schema_validation_error" and isinstance(diagnostic, dict):
+            count = diagnostic.get("validation_error_count")
+            if type(count) is int and 1 <= count <= 100:
+                failure["validation_error_count"] = count
+                if diagnostic.get("validation_error_count_capped") is True:
+                    failure["validation_error_count_capped"] = True
+            error_types = diagnostic.get("validation_error_types")
+            if isinstance(error_types, list):
+                safe_types = sorted(
+                    {
+                        value
+                        for value in error_types
+                        if type(value) is str and value in _SAFE_RELATIONS_ERROR_TYPES
+                    }
+                )[: len(_SAFE_RELATIONS_ERROR_TYPES)]
+                if safe_types:
+                    failure["validation_error_types"] = safe_types
+            field_paths = diagnostic.get("validation_field_paths")
+            if isinstance(field_paths, list):
+                safe_paths = sorted(
+                    {
+                        value
+                        for value in field_paths
+                        if type(value) is str and value in _SAFE_RELATIONS_ERROR_PATHS
+                    }
+                )[: len(_SAFE_RELATIONS_ERROR_PATHS)]
+                if safe_paths:
+                    failure["validation_field_paths"] = safe_paths
+            finish_reason = diagnostic.get("finish_reason")
+            if type(finish_reason) is str and finish_reason in _SAFE_FINISH_REASONS:
+                failure["finish_reason"] = finish_reason
         self.safe_adapter_failures.append(failure)
 
     def evidence(self) -> dict[str, Any]:
@@ -309,7 +378,16 @@ class _BudgetedStructuredLLM:
                 # Copy only fixed-shape scalar fields; never stringify the
                 # exception, response, or any provider-controlled value.
                 diagnostic = {
-                    key: candidate.get(key) for key in ("category", "http_status")
+                    key: candidate.get(key)
+                    for key in (
+                        "category",
+                        "http_status",
+                        "validation_error_count",
+                        "validation_error_count_capped",
+                        "validation_error_types",
+                        "validation_field_paths",
+                        "finish_reason",
+                    )
                 }
         except Exception:  # noqa: BLE001 - diagnostics must never mask the provider error.
             diagnostic = None
@@ -465,6 +543,53 @@ def build_e02_openrouter_model(api_key: str) -> Any:
     )
 
 
+def _safe_relations_validation_details(
+    error: Any, schema_name: Any, response: Any
+) -> dict[str, Any]:
+    """Extract only fixed Pydantic metadata for the RelationsOutput schema."""
+    if schema_name != "RelationsOutput":
+        return {}
+    try:
+        errors = error.errors(
+            include_input=False, include_context=False, include_url=False
+        )
+    except Exception:  # noqa: BLE001 - malformed diagnostics must be omitted.
+        errors = []
+    result: dict[str, Any] = {}
+    if errors:
+        result["validation_error_count"] = min(len(errors), 100)
+        if len(errors) > 100:
+            result["validation_error_count_capped"] = True
+        types: set[str] = set()
+        paths: set[str] = set()
+        for item in errors[:100]:
+            if not isinstance(item, dict):
+                continue
+            error_type = item.get("type")
+            if type(error_type) is str and error_type in _SAFE_RELATIONS_ERROR_TYPES:
+                types.add(error_type)
+            location = item.get("loc")
+            if not isinstance(location, (list, tuple)):
+                continue
+            # Array offsets are discarded; only an exact fixed schema path survives.
+            normalized = tuple(part for part in location if type(part) is not int)
+            if not normalized or any(type(part) is not str for part in normalized):
+                continue
+            path = ".".join(normalized)
+            if path in _SAFE_RELATIONS_ERROR_PATHS:
+                paths.add(path)
+        if types:
+            result["validation_error_types"] = sorted(types)
+        if paths:
+            result["validation_field_paths"] = sorted(paths)
+    metadata = getattr(response, "response_metadata", None)
+    if isinstance(metadata, Mapping):
+        finish_reason = metadata.get("finish_reason") or metadata.get("stop_reason")
+        if type(finish_reason) is str and finish_reason in _SAFE_FINISH_REASONS:
+            result["finish_reason"] = finish_reason
+    return result
+
+
 def build_e02_nvidia_nim_model(api_key: str) -> Any:
     """Build a bounded, single-inference NVIDIA NIM LangChain model offline.
 
@@ -531,6 +656,7 @@ def build_e02_nvidia_nim_model(api_key: str) -> Any:
                 self._poc_last_safe_failure = None
                 client = getattr(self, "_client", None)
                 previous_response = getattr(client, "last_response", None)
+                message = None
                 try:
                     message = (
                         bound.invoke(input)
@@ -587,6 +713,12 @@ def build_e02_nvidia_nim_model(api_key: str) -> Any:
                         "category": category,
                         "http_status": status,
                     }
+                    if category == "schema_validation_error":
+                        self._poc_last_safe_failure.update(
+                            _safe_relations_validation_details(
+                                exc, getattr(schema, "__name__", None), message
+                            )
+                        )
                     raise
 
             def invoke_once(input: Any, config: Any = None) -> dict[str, Any]:
@@ -1008,6 +1140,49 @@ def run_e02_nvidia_single_object(
         objects=[dict(sales)],
         fail_fast=True,
         relations_enabled=False,
+        configured_max_output_tokens=E02_NVIDIA_MAX_OUTPUT_TOKENS,
+        root=root,
+    )
+
+
+def run_e02_nvidia_full_fixture(
+    model: Any,
+    *,
+    live_authorized: bool = False,
+    root: Path | None = None,
+) -> dict[str, Any]:
+    """Prepare the six-object, metadata-only NVIDIA comparison.
+
+    The caller must inject the already-built, strict-schema NVIDIA model and
+    separately authorize live use. Deterministic fakes are allowed offline.
+    The invocation ceiling counts SCE adapter calls, not SDK/HTTP requests.
+    """
+    if model is None:
+        raise ValueError(
+            "an already-instantiated NVIDIA model or deterministic fake is required"
+        )
+    if not _is_deterministic_fake(model):
+        model_id = getattr(model, "model", None) or getattr(model, "model_name", None)
+        if (
+            model_id != E02_NVIDIA_NIM_MODEL_ID
+            or getattr(model, "max_tokens", None) != E02_NVIDIA_MAX_OUTPUT_TOKENS
+            or getattr(type(model), "_poc_e02_strict_schema_adapter", False) is not True
+        ):
+            raise ValueError(
+                "E02 requires the configured strict-schema NVIDIA model with a 512-token cap"
+            )
+        if _installed_sce_commit() != E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT:
+            raise RuntimeError("E02 requires the exact pinned SCE diagnostic commit")
+    return run_live_demo(
+        model,
+        sampling_enabled=False,
+        live_authorized=live_authorized,
+        namespace="e02_nvidia_full_fixture",
+        experiment_id="e02-nvidia-six-object",
+        max_adapter_invocations=E02_NVIDIA_FULL_FIXTURE_MAX_ADAPTER_INVOCATIONS,
+        objects=[dict(item) for item in OBJECTS],
+        fail_fast=True,
+        relations_enabled=True,
         configured_max_output_tokens=E02_NVIDIA_MAX_OUTPUT_TOKENS,
         root=root,
     )

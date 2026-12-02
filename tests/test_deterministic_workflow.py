@@ -13,7 +13,7 @@ from semantic_context_engine.errors import (
 )
 
 from sce_poc.compile_catalog import build_config
-from sce_poc.database import compute_ground_truth, get_connection
+from sce_poc.database import OBJECTS, compute_ground_truth, get_connection
 from sce_poc.evaluation import (
     evaluate_catalog,
     evaluate_relationships,
@@ -21,6 +21,7 @@ from sce_poc.evaluation import (
 )
 from sce_poc.experiments import (
     E02_FREE_REQUEST_INTERVAL_SECONDS,
+    E02_NVIDIA_FULL_FIXTURE_MAX_ADAPTER_INVOCATIONS,
     E02_NVIDIA_MAX_OUTPUT_TOKENS,
     E02_NVIDIA_SINGLE_OBJECT_KEY,
     E02_NVIDIA_SINGLE_OBJECT_MAX_ADAPTER_INVOCATIONS,
@@ -41,6 +42,7 @@ from sce_poc.experiments import (
     experiment_e05_incremental_compilation,
     experiment_human_override_precedence,
     prepare_wide_object,
+    run_e02_nvidia_full_fixture,
     run_e02_nvidia_single_object,
     run_live_demo,
 )
@@ -68,6 +70,82 @@ def test_synthetic_reference_values_are_reproduced_by_sql() -> None:
     assert actual["gross_revenue_coverage_web"] == "2/2"
     assert actual["gross_revenue_coverage_store"] == "0/2"
     assert actual["daily_inventory_grain_rows"] == 4
+
+
+def test_formula_evaluation_distinguishes_uncertainty_from_wrong_semantics() -> None:
+    truth = load_ground_truth()
+    expected_columns = truth["object_columns"]["sales"]
+    structural = {
+        "objects": {
+            "sales": {
+                "columns": {name: {"data_type": "VARCHAR"} for name in expected_columns}
+            }
+        }
+    }
+    semantic = {
+        "entities": {
+            "sales": {
+                "grain": truth["expected_grains"]["sales"],
+                "time_column": "day",
+                "hierarchies": [],
+                "columns": [
+                    {
+                        "name": name,
+                        "role": truth["expected_column_roles"]["sales"].get(
+                            name, "dimension"
+                        ),
+                        "recompute_from": ["revenue", "orders"]
+                        if name == "average_ticket"
+                        else [],
+                        "recompute_candidates": [],
+                        "formula_choice_status": "unverified",
+                    }
+                    for name in expected_columns
+                ],
+            }
+        }
+    }
+    result = evaluate_catalog(
+        structural,
+        semantic,
+        _truth_for_sales_only(truth),
+    )
+    formula = result["checks"]["formula_operands_and_aggregation_safety"]
+    assert formula["status"] == "partial"
+    assert formula["confirmed_mismatches"] == {}
+    assert formula["uncertainties"]["sales.average_ticket"] == {
+        "choice_status": "unverified",
+        "aggregation_operator_recorded": False,
+    }
+
+    semantic["entities"]["sales"]["columns"][-1]["recompute_from"] = ["revenue"]
+    failed = evaluate_catalog(
+        structural,
+        semantic,
+        _truth_for_sales_only(truth),
+    )["checks"]["formula_operands_and_aggregation_safety"]
+    assert failed["status"] == "fail"
+    assert failed["confirmed_mismatches"]["sales.average_ticket"][
+        "actual_operands"
+    ] == ["revenue"]
+
+
+def _truth_for_sales_only(truth: dict) -> dict:
+    scoped = dict(truth)
+    for key in (
+        "object_columns",
+        "expected_grains",
+        "expected_time_columns",
+        "expected_column_roles",
+        "expected_formulas",
+        "expected_hierarchies",
+    ):
+        scoped[key] = (
+            {"sales": truth[key]["sales"]}
+            if key in truth and "sales" in truth[key]
+            else {}
+        )
+    return scoped
 
 
 def test_e01_publishes_and_runtime_works_after_source_close(tmp_path: Path) -> None:
@@ -260,7 +338,39 @@ def test_e02_nvidia_single_object_runs_scoped_offline_and_records_limits(
     assert config["relations_enabled"] is False
     assert config["sampling_enabled"] is False
     assert config["configured_max_output_tokens"] == E02_NVIDIA_MAX_OUTPUT_TOKENS
-    assert config["request_budget"]["object_count"] == 1
+
+
+def test_e02_nvidia_full_fixture_prepares_all_objects_and_relations_offline(
+    tmp_path: Path,
+) -> None:
+    model = DeterministicFakeLLM()
+    result = run_e02_nvidia_full_fixture(model, root=tmp_path)
+
+    expected_keys = {item["key"] for item in OBJECTS}
+    assert result["report"]["status"] == "published"
+    assert result["live_provider_executed"] is False
+    assert result["evaluation"]["sql_ground_truth"]["status"] == "pass"
+    assert result["request_budget"]["object_count"] == len(expected_keys) == 6
+    assert (
+        result["request_budget"]["max_sce_adapter_invocations"]
+        == E02_NVIDIA_FULL_FIXTURE_MAX_ADAPTER_INVOCATIONS
+    )
+    assert result["report"]["relations"]["aggregate_queries"] > 0
+    runtime_keys = {
+        item["chave"] for item in result["runtime"]["catalog_index"]["data"]
+    }
+    assert runtime_keys == expected_keys
+
+    config = json.loads(
+        (tmp_path / "e02-nvidia-six-object" / "experiment_config.json").read_text()
+    )
+    assert set(config["object_scope"]) == expected_keys
+    assert config["fail_fast"] is True
+    assert config["relations_enabled"] is True
+    assert config["sampling_enabled"] is False
+    assert config["profiling_enabled"] is False
+    assert config["configured_max_output_tokens"] == E02_NVIDIA_MAX_OUTPUT_TOKENS
+    assert config["request_budget"]["max_sce_adapter_invocations"] == 50
 
 
 def test_e02_nvidia_single_object_stops_after_first_offline_model_error(
