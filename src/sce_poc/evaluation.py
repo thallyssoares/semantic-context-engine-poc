@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from importlib.metadata import PackageNotFoundError, version
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import yaml
 
@@ -1105,4 +1110,136 @@ def run_full_evaluation(
             report,
             overrides_applied=overrides_applied,
         ),
+    }
+
+
+_REEVALUATION_INPUTS = (
+    "experiment_config.json",
+    "structural.json",
+    "semantic.json",
+    "compilation_report.json",
+)
+
+
+def _sha256_bytes(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _read_artifact_json(path: Path) -> dict[str, Any]:
+    return _decode_artifact_json(path.read_bytes(), path.name)
+
+
+def _decode_artifact_json(content: bytes, name: str) -> dict[str, Any]:
+    value = json.loads(content)
+    if not isinstance(value, dict):
+        raise TypeError(f"Expected a JSON object in {name}")
+    return value
+
+
+def _evaluation_provenance(
+    source_dir: Path,
+    source_files: tuple[str, ...],
+    *,
+    ground_truth_path: Path | None = None,
+    evaluator_file: Path | None = None,
+    source_hashes: dict[str, str] | None = None,
+    ground_truth_sha256: str | None = None,
+) -> dict[str, Any]:
+    evaluator_path = evaluator_file or Path(__file__)
+    try:
+        evaluator_version = version("semantic-context-engine-poc")
+    except PackageNotFoundError:
+        evaluator_version = "unknown"
+    manifest = {}
+    for name in source_files:
+        source_hash = (
+            source_hashes[name]
+            if source_hashes is not None and name in source_hashes
+            else _sha256_bytes((source_dir / name).read_bytes())
+        )
+        manifest[name] = {
+            "sha256": source_hash,
+        }
+    selected_truth = ground_truth_path or Path(
+        str(files("sce_poc").joinpath("data", "ground_truth.yaml"))
+    )
+    truth_reference = str(selected_truth.resolve())
+    truth_hash = ground_truth_sha256 or _sha256_bytes(selected_truth.read_bytes())
+    return {
+        "evaluator_version": evaluator_version,
+        "evaluator_code_sha256": _sha256_bytes(evaluator_path.read_bytes()),
+        "evaluated_at_utc": datetime.now(UTC).isoformat(),
+        "source_artifact_id": source_dir.name,
+        "source_artifact_reference": str(source_dir.resolve()),
+        "source_artifacts": manifest,
+        "ground_truth_reference": truth_reference,
+        "ground_truth_sha256": truth_hash,
+    }
+
+
+def reevaluate_artifacts(
+    source_dir: Path,
+    output_dir: Path | None = None,
+    *,
+    ground_truth_path: Path | None = None,
+) -> dict[str, Any]:
+    """Re-evaluate saved artifacts into a new directory without changing inputs."""
+    source = source_dir.resolve(strict=True)
+    artifact_names = (*_REEVALUATION_INPUTS, "evaluation_results.json")
+    artifact_bytes = {name: (source / name).read_bytes() for name in artifact_names}
+    source_hashes = {
+        name: _sha256_bytes(content) for name, content in artifact_bytes.items()
+    }
+    inputs = {
+        name: _decode_artifact_json(artifact_bytes[name], name)
+        for name in _REEVALUATION_INPUTS
+    }
+    original_evaluation = _decode_artifact_json(
+        artifact_bytes["evaluation_results.json"], "evaluation_results.json"
+    )
+    original_sql = original_evaluation.get("sql_ground_truth", {}).get("actual")
+    if not isinstance(original_sql, dict):
+        raise TypeError("Source evaluation has no SQL ground-truth actual values")
+    selected_truth = ground_truth_path or Path(
+        str(files("sce_poc").joinpath("data", "ground_truth.yaml"))
+    )
+    truth_bytes = selected_truth.read_bytes()
+    truth = yaml.safe_load(truth_bytes) or {}
+    if not isinstance(truth, dict):
+        raise TypeError("Ground-truth file must contain a YAML object")
+    evaluated = run_full_evaluation(
+        original_sql,
+        inputs["structural.json"],
+        inputs["semantic.json"],
+        truth,
+        report=inputs["compilation_report.json"],
+        overrides_applied=bool(
+            inputs["experiment_config.json"].get("overrides_applied")
+        ),
+    )
+    if output_dir is None:
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        destination = source / "reevaluations" / f"evaluation-{stamp}-{uuid4().hex[:8]}"
+    else:
+        destination = output_dir.resolve()
+    if destination == source:
+        raise ValueError("Re-evaluation output must be separate from source artifacts")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.mkdir(exist_ok=False)
+    evaluated["evaluation_provenance"] = _evaluation_provenance(
+        source,
+        (*_REEVALUATION_INPUTS, "evaluation_results.json"),
+        ground_truth_path=selected_truth,
+        source_hashes=source_hashes,
+        ground_truth_sha256=_sha256_bytes(truth_bytes),
+    )
+    result_path = destination / "evaluation_results.json"
+    result_path.write_text(
+        json.dumps(evaluated, indent=2, default=str) + "\n", encoding="utf-8"
+    )
+    return {
+        "source_artifact": str(source),
+        "output_artifact": str(destination),
+        "evaluation_results": evaluated,
+        "result_path": str(result_path),
     }

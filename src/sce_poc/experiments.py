@@ -20,7 +20,12 @@ from semantic_context_engine.errors import ProviderPermanentError
 
 from sce_poc.compile_catalog import CatalogSession
 from sce_poc.database import OBJECTS, compute_ground_truth
-from sce_poc.evaluation import evaluate_catalog, load_ground_truth, run_full_evaluation
+from sce_poc.evaluation import (
+    _evaluation_provenance,
+    evaluate_catalog,
+    load_ground_truth,
+    run_full_evaluation,
+)
 
 # Pinned SCE 0.3.0 currently has at most four generation stages per object
 # (taxonomy, families, synthesis, one grain correction), two attempts per
@@ -947,6 +952,7 @@ def _capture(
         "sce_commit": sce_commit,
         "object_scope": scope_keys,
         "fail_fast": fail_fast,
+        "overrides_applied": overrides_applied,
         "relations_enabled": relations_enabled,
         "configured_max_output_tokens": configured_max_output_tokens,
         "provider_model": model if isinstance(model, dict) else _model_evidence(model),
@@ -968,6 +974,15 @@ def _capture(
     _write(out / "runtime_index.json", runtime.get("catalog_index"))
     _write(out / "runtime_details.json", runtime.get("object_details"))
     _write(out / "compilation_report.json", report)
+    evaluation["evaluation_provenance"] = _evaluation_provenance(
+        out,
+        (
+            "experiment_config.json",
+            "structural.json",
+            "semantic.json",
+            "compilation_report.json",
+        ),
+    )
     _write(out / "evaluation_results.json", evaluation)
     return {
         "experiment_id": experiment_id,

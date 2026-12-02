@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from copy import deepcopy
 from decimal import Decimal
@@ -12,12 +13,14 @@ from semantic_context_engine.errors import (
     ProviderTransientError,
 )
 
+from sce_poc import evaluation as evaluation_module
 from sce_poc.compile_catalog import build_config
 from sce_poc.database import OBJECTS, compute_ground_truth, get_connection
 from sce_poc.evaluation import (
     evaluate_catalog,
     evaluate_relationships,
     load_ground_truth,
+    reevaluate_artifacts,
 )
 from sce_poc.experiments import (
     E02_FREE_REQUEST_INTERVAL_SECONDS,
@@ -180,6 +183,19 @@ def test_e01_publishes_and_runtime_works_after_source_close(tmp_path: Path) -> N
         "37bc47966ec524c8f81dbe252a9a5f093093637d",
     }
     assert result["evaluation"]["sql_ground_truth"]["status"] == "pass"
+    provenance = result["evaluation"]["evaluation_provenance"]
+    evaluator_path = Path(evaluation_module.__file__)
+    assert (
+        provenance["evaluator_code_sha256"]
+        == hashlib.sha256(evaluator_path.read_bytes()).hexdigest()
+    )
+    assert "compilation_report.json" in provenance["source_artifacts"]
+    assert (
+        provenance["ground_truth_sha256"]
+        == hashlib.sha256(
+            Path(provenance["ground_truth_reference"]).read_bytes()
+        ).hexdigest()
+    )
     relationship_checks = result["evaluation"]["catalog_evaluation"]["checks"]
     assert (
         relationship_checks["relationship_keys_direction_coverage_and_fanout"]["status"]
@@ -673,6 +689,65 @@ def test_human_override_precedence_is_checked_from_published_guidance(
     assert actual["role"] == "non_additive_measure"
     assert actual["operands"] == ["revenue", "orders"]
     assert actual["status"] == "review_required"
+
+
+def test_reevaluation_records_code_and_source_hashes_without_mutating_originals(
+    tmp_path: Path,
+) -> None:
+    experiment = experiment_e02_deterministic_fake(tmp_path / "runs")
+    source = Path(experiment["artifacts"])
+    original_bytes = {path.name: path.read_bytes() for path in source.glob("*.json")}
+    destination = tmp_path / "reevaluated"
+
+    result = reevaluate_artifacts(source, destination)
+
+    assert result["result_path"] == str(destination / "evaluation_results.json")
+    provenance = result["evaluation_results"]["evaluation_provenance"]
+    evaluator_path = Path(evaluation_module.__file__)
+    assert (
+        provenance["evaluator_code_sha256"]
+        == hashlib.sha256(evaluator_path.read_bytes()).hexdigest()
+    )
+    assert provenance["evaluator_version"] in {"0.1.0", "unknown"}
+    assert provenance["source_artifact_reference"] == str(source.resolve())
+    assert len(provenance["evaluated_at_utc"]) > 10
+    for name, content in original_bytes.items():
+        assert (source / name).read_bytes() == content
+        if name in provenance["source_artifacts"]:
+            assert (
+                provenance["source_artifacts"][name]["sha256"]
+                == hashlib.sha256(content).hexdigest()
+            )
+    assert "evaluation_results.json" in provenance["source_artifacts"]
+    assert (destination / "evaluation_results.json").is_file()
+
+    default_one = reevaluate_artifacts(source)
+    default_two = reevaluate_artifacts(source)
+    assert default_one["output_artifact"] != default_two["output_artifact"]
+    assert Path(default_one["output_artifact"]).parent == source / "reevaluations"
+    assert Path(default_two["output_artifact"]).parent == source / "reevaluations"
+
+
+def test_reevaluation_refuses_source_or_existing_output_directory(
+    tmp_path: Path,
+) -> None:
+    experiment = experiment_e02_deterministic_fake(tmp_path / "runs")
+    source = Path(experiment["artifacts"])
+    source_bytes = {path.name: path.read_bytes() for path in source.glob("*.json")}
+    existing = tmp_path / "already-there"
+    existing.mkdir()
+    marker = existing / "keep.txt"
+    marker.write_text("unchanged", encoding="utf-8")
+
+    with pytest.raises(FileExistsError):
+        reevaluate_artifacts(source, existing)
+    with pytest.raises(ValueError, match="separate"):
+        reevaluate_artifacts(source, source)
+
+    assert marker.read_text(encoding="utf-8") == "unchanged"
+    assert {path.name: path.read_bytes() for path in source.glob("*.json")} == (
+        source_bytes
+    )
 
 
 def test_formula_evaluator_requires_exact_approved_operands(tmp_path: Path) -> None:

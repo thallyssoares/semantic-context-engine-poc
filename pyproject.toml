@@ -26,6 +26,7 @@ sce-poc-e03 = "sce_poc.cli:e03"
 sce-poc-e04 = "sce_poc.cli:e04"
 sce-poc-e05 = "sce_poc.cli:e05"
 sce-poc-e07 = "sce_poc.cli:e07"
+sce-poc-reevaluate = "sce_poc.cli:reevaluate"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
