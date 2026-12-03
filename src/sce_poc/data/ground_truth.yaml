@@ -116,6 +116,31 @@ expected_relationship_metrics:
     verdict: warning_many_to_many
     source_fanout: 1.5
     target_fanout: 1.5
+expected_safe_relationship_transformations:
+  - source: sales
+    target: stores
+    source_keys: [store_id]
+    target_keys: [store_id]
+    type: join
+    transformations:
+      - {source_transform: identity, target_transform: identity}
+    conditions: []
+  - source: sales
+    target: products
+    source_keys: [product_id]
+    target_keys: [product_id]
+    type: join
+    transformations:
+      - {source_transform: identity, target_transform: identity}
+    conditions: []
+  - source: stores
+    target: monthly_targets
+    source_keys: [store_id]
+    target_keys: [store_id]
+    type: join
+    transformations:
+      - {source_transform: identity, target_transform: identity}
+    conditions: []
 expected_formulas:
   sales:
     average_ticket:

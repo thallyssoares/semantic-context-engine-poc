@@ -457,6 +457,25 @@ def _expected_transforms_by_signature(
     truth: dict[str, Any],
 ) -> dict[tuple[Any, ...], tuple[Any, ...] | None]:
     result = {}
+    # Positive relation fixtures carry identity independently of measured rows.
+    # This avoids making key-only positives inherit incomplete identity data.
+    for expected in truth.get("expected_safe_relationship_transformations", []):
+        if (
+            isinstance(expected, dict)
+            and all(
+                key in expected
+                for key in ("source", "target", "source_keys", "target_keys", "type")
+            )
+            and isinstance(expected.get("transformations"), list)
+        ):
+            signature = (
+                expected["source"],
+                expected["target"],
+                tuple(expected["source_keys"]),
+                tuple(expected["target_keys"]),
+                expected["type"],
+            )
+            result[signature] = _relationship_transformations(expected)
     for expected in truth.get("expected_relationship_metrics", []):
         if not isinstance(expected, dict) or not isinstance(
             expected.get("transformations"), list
@@ -477,6 +496,19 @@ def _expected_conditions_by_signature(
     truth: dict[str, Any],
 ) -> dict[tuple[Any, ...], Any]:
     result = {}
+    for expected in truth.get("expected_safe_relationship_transformations", []):
+        if isinstance(expected, dict) and all(
+            key in expected
+            for key in ("source", "target", "source_keys", "target_keys", "type")
+        ):
+            signature = (
+                expected["source"],
+                expected["target"],
+                tuple(expected["source_keys"]),
+                tuple(expected["target_keys"]),
+                expected["type"],
+            )
+            result[signature] = _relationship_conditions(expected)
     for expected in truth.get("expected_relationship_metrics", []):
         if not isinstance(expected, dict):
             continue
@@ -713,6 +745,7 @@ def evaluate_relationships(
             }
         )
     false_positives: list[str] = []
+    false_positive_candidate_details: list[dict[str, Any]] = []
     verified_rejections: list[str] = []
     discovery_absences: list[str] = []
     unresolved_negative: list[dict[str, Any]] = []
@@ -745,6 +778,21 @@ def evaluate_relationships(
         accepted = [item for item in matching if item.get("verdict") == "accepted"]
         if accepted:
             false_positives.append(repr(signature))
+            false_positive_candidate_details.append(
+                {
+                    "expected_signature": repr(signature),
+                    "accepted_candidate_identities": [
+                        repr(_relationship_identity(item)) for item in accepted
+                    ],
+                    "all_matching_candidate_verdicts": [
+                        {
+                            "candidate_identity": repr(_relationship_identity(item)),
+                            "verdict": item.get("verdict"),
+                        }
+                        for item in matching
+                    ],
+                }
+            )
         elif not matching and (
             not budget_completion_known
             or deferred_pairs
@@ -788,6 +836,7 @@ def evaluate_relationships(
     duplicate_exact_candidates = [
         {
             "signature": repr(signature[0]),
+            "candidate_identity": repr(signature),
             "transformations": signature[1],
             "conditions": signature[2],
             "count": len(matches),
@@ -796,17 +845,30 @@ def evaluate_relationships(
         for signature, matches in duplicate_mapping_groups.items()
         if len(matches) > 1
     ]
+
+    def candidate_has_reviewed_identity(item: dict[str, Any]) -> bool:
+        signature = _relationship_signature(item)
+        if signature in safe_expected or signature in unsafe_expected:
+            return True
+        if signature not in negative_expected:
+            return False
+        expected_transform = expected_transforms.get(signature)
+        return (
+            expected_transform is not None
+            and _relationship_transformations(item) == expected_transform
+            and _relationship_conditions(item) == expected_conditions.get(signature, ())
+        )
+
     unreviewed_accepted = [
         {
-            "signature": repr(signature),
+            "signature": repr(_relationship_identity(item)),
+            "relationship_signature": repr(_relationship_signature(item)),
             "verdict": item.get("verdict"),
             "metrics": item.get("metrics", {}),
         }
         for item in candidates
         if item.get("verdict") == "accepted"
-        and _relationship_signature(item) not in safe_expected
-        and _relationship_signature(item) not in unsafe_expected
-        and _relationship_signature(item) not in negative_expected
+        and not candidate_has_reviewed_identity(item)
     ]
     unsafe_details: list[dict[str, Any]] = []
     unsafe_violations = []
@@ -967,15 +1029,14 @@ def evaluate_relationships(
             )
     unexpected_accepted = [
         {
-            "signature": repr(signature),
+            "signature": repr(_relationship_identity(item)),
+            "relationship_signature": repr(_relationship_signature(item)),
             "metrics": item.get("metrics", {}),
             "verdict": item.get("verdict"),
         }
         for item in candidates
         if item.get("verdict") == "accepted"
-        and _relationship_signature(item) not in safe_expected
-        and _relationship_signature(item) not in unsafe_expected
-        and _relationship_signature(item) not in negative_expected
+        and not candidate_has_reviewed_identity(item)
     ]
     confusion_status = (
         "fail"
@@ -1022,6 +1083,7 @@ def evaluate_relationships(
             "true_negatives": true_negatives,
             "false_positives": len(false_positives),
             "false_positive_signatures": false_positives,
+            "false_positive_candidate_details": false_positive_candidate_details,
             "verified_negative_rejections": verified_rejections,
             "negative_discovery_absences": discovery_absences,
             "unresolved_negative_count": len(unresolved_negative),

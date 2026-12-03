@@ -820,6 +820,18 @@ def test_relationship_evaluator_counts_known_false_positives_and_fanout_errors()
         ): item.get("transformations")
         for item in truth["expected_relationship_metrics"]
     }
+    transforms_by_signature.update(
+        {
+            (
+                item["source"],
+                item["target"],
+                tuple(item["source_keys"]),
+                tuple(item["target_keys"]),
+                item["type"],
+            ): item["transformations"]
+            for item in truth["expected_safe_relationship_transformations"]
+        }
+    )
     for index, safe in enumerate(truth["expected_safe_relationships"]):
         item = {
             "source": safe[0],
@@ -1174,6 +1186,8 @@ def test_relationship_identity_includes_conditions_and_unsafe_checks_all_candida
     ]
     assert len(duplicate_groups) == 1
     assert duplicate_groups[0]["count"] == 2
+    assert duplicate_groups[0]["verdicts"] == ["accepted", "accepted"]
+    assert "candidate_identity" in duplicate_groups[0]
 
 
 def test_multiple_candidates_do_not_overwrite_positive_or_negative_evidence() -> None:
@@ -1234,6 +1248,131 @@ def test_multiple_candidates_do_not_overwrite_positive_or_negative_evidence() ->
     assert confusion["false_negatives"] == 0
     assert confusion["false_positives"] == 1
     assert confusion["true_negatives"] == 0
+
+
+def test_unreviewed_candidate_reports_use_each_candidate_identity() -> None:
+    base = {
+        "source": "sales",
+        "target": "events",
+        "source_keys": ["event_id"],
+        "target_keys": ["event_id"],
+        "type": "join",
+        "verdict": "accepted",
+        "conditions": [],
+        "metrics": {},
+    }
+    candidates = [
+        {
+            **base,
+            "transformations": [
+                {"source_transform": "identity", "target_transform": "identity"}
+            ],
+        },
+        {
+            **base,
+            "transformations": [
+                {"source_transform": "lower", "target_transform": "identity"}
+            ],
+        },
+    ]
+    confusion = evaluate_relationships(
+        {"relations": {"pairs_deferred_budget": 0, "items": candidates}},
+        {
+            "expected_safe_relationships": [],
+            "expected_unsafe_relationships": [],
+            "expected_negative_relationships": [],
+            "expected_relationship_metrics": [],
+        },
+    )["relationship_discovery_confusion"]
+    reported = confusion["unreviewed_accepted_candidates"]
+    assert len(reported) == 2
+    assert len({item["signature"] for item in reported}) == 2
+    assert all(
+        "('sales', 'events'" in item["relationship_signature"] for item in reported
+    )
+    unexpected = evaluate_relationships(
+        {"relations": {"pairs_deferred_budget": 0, "items": candidates}},
+        {
+            "expected_safe_relationships": [],
+            "expected_unsafe_relationships": [],
+            "expected_negative_relationships": [],
+            "expected_relationship_metrics": [],
+        },
+    )["relationship_keys_direction_coverage_and_fanout"][
+        "unexpected_accepted_candidates"
+    ]
+    assert [item["signature"] for item in unexpected] == [
+        item["signature"] for item in reported
+    ]
+
+
+def test_negative_reporting_preserves_candidate_identity_and_verdicts() -> None:
+    expected = {
+        "source": "sales",
+        "target": "monthly_targets",
+        "source_keys": ["product_id"],
+        "target_keys": ["store_id"],
+        "type": "join",
+        "transformations": [
+            {"source_transform": "identity", "target_transform": "identity"}
+        ],
+        "conditions": [],
+    }
+    accepted = {**expected, "verdict": "accepted", "metrics": {}}
+    rejected = {**expected, "verdict": "rejected", "metrics": {}}
+    other_identity = {
+        **accepted,
+        "transformations": [
+            {"source_transform": "lower", "target_transform": "identity"}
+        ],
+    }
+    confusion = evaluate_relationships(
+        {
+            "relations": {
+                "pairs_deferred_budget": 0,
+                "items": [accepted, rejected, other_identity],
+            }
+        },
+        {
+            "expected_safe_relationships": [],
+            "expected_unsafe_relationships": [],
+            "expected_negative_relationships": [expected],
+            "expected_relationship_metrics": [],
+        },
+    )["relationship_discovery_confusion"]
+    assert confusion["false_positives"] == 1
+    details = confusion["false_positive_candidate_details"]
+    assert len(details) == 1
+    assert len(details[0]["accepted_candidate_identities"]) == 1
+    assert [
+        row["verdict"] for row in details[0]["all_matching_candidate_verdicts"]
+    ] == ["accepted", "rejected"]
+    assert confusion["unreviewed_accepted_candidates"][0]["signature"] == repr(
+        (
+            ("sales", "monthly_targets", ("product_id",), ("store_id",), "join"),
+            (("lower", "identity", None, None),),
+            (),
+        )
+    )
+
+
+def test_positive_ground_truth_declares_identity_for_three_unmeasured_relations() -> (
+    None
+):
+    truth = load_ground_truth()
+    expected = truth["expected_safe_relationship_transformations"]
+    assert len(expected) == 3
+    items = []
+    for relation in expected:
+        items.append({**relation, "verdict": "accepted", "metrics": {}})
+    for relation in truth["expected_relationship_metrics"][:3]:
+        items.append({**relation, "metrics": {}})
+    confusion = evaluate_relationships(
+        {"relations": {"pairs_deferred_budget": 0, "items": items}}, truth
+    )["relationship_discovery_confusion"]
+    assert confusion["true_positives"] == 5
+    assert confusion["false_negatives"] == 0
+    assert confusion["unresolved_expected_count"] == 0
 
 
 def test_profiling_and_sampling_are_wired_to_sce_policies(tmp_path: Path) -> None:
