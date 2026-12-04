@@ -60,7 +60,7 @@ def test_public_sce_imports_match_pinned_release() -> None:
 def test_data_files_are_packaged_and_match_reviewable_source() -> None:
     root = Path(__file__).resolve().parents[1]
     project_data = Path(__file__).resolve().parents[1] / "src" / "sce_poc" / "data"
-    for name in ("schema.sql", "seed.sql", "ground_truth.yaml"):
+    for name in ("schema.sql", "seed.sql", "ground_truth.yaml", "schema_fd.sql", "seed_fd.sql", "ground_truth_phase3.yaml"):
         project_file = root / "data" / name
         installed_file = project_data / name
         assert project_file.read_bytes() == installed_file.read_bytes()

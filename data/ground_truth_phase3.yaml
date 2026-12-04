@@ -1,14 +1,17 @@
 abstention_test_cases:
-- description: sales→daily_inventory without day in source_keys is not_checked
-  expected:
-    served: false
-    verdict: not_checked
-  name: insufficient_day_in_keys
-- description: products→daily_inventory with department not in grain is unsafe
-  expected:
-    reason: department not in grain
-    unsafe: true
-  name: department_not_in_grain
+- name: missing_day_candidate
+  description: The candidate omitting day is observed as warning_many_to_many by the
+    installed SCE run; this is a warning, not proof of abstention.
+  observed:
+    verdict: warning_many_to_many
+    joined_rows: 10
+  business_expectation: Do not use the store/product-only join to associate daily
+    inventory with sales.
+- name: department_not_in_inventory_grain
+  description: Department is not a daily_inventory grain key; this is a semantic safety
+    expectation, not an observed SCE abstention.
+  business_expectation: Do not claim department-level inventory attribution from product_id
+    alone.
 dataset_revision: phase3-branching-2026-12-04
 deprecated_columns: []
 description: Synthetic retail with multiple departments/categories/subcategories/products,
@@ -79,12 +82,6 @@ expected_hierarchies:
   products:
   - - department
     - category
-    - subcategory
-  - - department
-    - category
-    - subcategory
-  - - department
-    - subcategory
 expected_human_overrides:
   sales:
     average_ticket:
@@ -98,93 +95,42 @@ expected_human_overrides:
       operands:
       - department
       role: dimension
-expected_negative_relationships:
-- conditions: []
-  source: sales
-  source_keys:
-  - product_id
-  target: monthly_targets
-  target_keys:
-  - store_id
-  transformations:
-  - source_transform: identity
-    target_transform: identity
-  type: join
+expected_negative_relationships: []
 expected_relationship_metrics:
 - source: sales
-  source_fanout: 1.0
-  source_keys:
-  - store_id
-  - day
-  source_match_rate: 1.0
-  target: monthly_targets
-  target_fanout: 2.0
-  target_keys:
-  - store_id
-  - month
-  target_match_rate: 1.0
-  transformations:
-  - source_transform: identity
-    target_transform: identity
-  - source_transform: month
-    target_transform: identity
-  type: temporal
-  verdict: accepted
-- source: sales
-  source_fanout: 1.0
-  source_keys:
-  - store_id
-  - product_id
-  - day
-  source_match_rate: 1.0
   target: daily_inventory
-  target_fanout: 1.3333333333333333
-  target_keys:
-  - store_id
-  - product_id
-  - day
-  target_match_rate: 0.75
-  transformations:
-  - source_transform: identity
-    target_transform: identity
-  - source_transform: identity
-    target_transform: identity
-  - source_transform: identity
-    target_transform: identity
-  type: temporal
-  verdict: accepted
-- source: sales
-  source_fanout: 1.0
-  source_keys:
-  - store_id
-  source_match_rate: 1.0
-  target: monthly_targets
-  target_fanout: 2.0
-  target_keys:
-  - store_id
-  target_match_rate: 1.0
-  transformations:
-  - source_transform: identity
-    target_transform: identity
-  type: join
-  verdict: accepted
-- source: sales
-  source_fanout: 1.5
   source_keys:
   - store_id
   - product_id
-  target: daily_inventory
-  target_fanout: 1.5
   target_keys:
   - store_id
   - product_id
-  transformations:
-  - source_transform: identity
-    target_transform: identity
-  - source_transform: identity
-    target_transform: identity
   type: join
   verdict: warning_many_to_many
+  source_match_rate: 1.0
+  target_match_rate: 1.0
+  source_fanout: 1.25
+  target_fanout: 1.25
+  joined_rows: 10
+  matched_keys: 7
+- source: sales
+  target: daily_inventory
+  source_keys:
+  - store_id
+  - product_id
+  - day
+  target_keys:
+  - store_id
+  - product_id
+  - day
+  type: temporal
+  verdict: accepted
+  source_match_rate: 1.0
+  target_match_rate: 1.0
+  source_fanout: 1.0
+  target_fanout: 1.0
+  joined_rows: 8
+  matched_keys: 8
 expected_safe_relationship_transformations:
 - conditions: []
   source: sales
@@ -208,17 +154,6 @@ expected_safe_relationship_transformations:
   - source_transform: identity
     target_transform: identity
   type: join
-- conditions: []
-  source: stores
-  source_keys:
-  - store_id
-  target: monthly_targets
-  target_keys:
-  - store_id
-  transformations:
-  - source_transform: identity
-    target_transform: identity
-  type: join
 expected_safe_relationships:
 - - sales
   - stores
@@ -230,18 +165,6 @@ expected_safe_relationships:
   - - product_id
   - - product_id
   - join
-- - stores
-  - monthly_targets
-  - - store_id
-  - - store_id
-  - join
-- - sales
-  - monthly_targets
-  - - store_id
-    - day
-  - - store_id
-    - month
-  - temporal
 - - sales
   - daily_inventory
   - - store_id
@@ -256,11 +179,6 @@ expected_safe_relationships:
   - - product_id
   - - product_id
   - join
-- - sales
-  - monthly_targets
-  - - store_id
-  - - store_id
-  - join
 - - stores
   - daily_inventory
   - - store_id
@@ -272,11 +190,6 @@ expected_time_columns:
   monthly_targets: month
   sales: day
 expected_unsafe_relationships:
-- - sales
-  - monthly_targets
-  - - store_id
-  - - store_id
-  - join
 - - sales
   - daily_inventory
   - - store_id
@@ -353,11 +266,12 @@ positive_test_cases:
     grain_match: true
     role: non_additive_measure
   name: daily_inventory_non_additive
-- description: products hierarchy path [department, category, subcategory] is valid
-    branch A
+- description: Phase 3 products hierarchy edge [department, category] is valid.
   expected:
     hierarchy_valid: true
-    path: full
+    path:
+    - department
+    - category
   name: products_hierarchy_branch_a
 - description: sales→daily_inventory with day in source_keys is accepted
   expected:
@@ -365,3 +279,54 @@ positive_test_cases:
     verdict: accepted
   name: temporal_join_sales_daily
 sales_row_count: 8
+independent_sql_evidence:
+  sales_daily_inventory_without_day:
+    join_keys:
+    - store_id
+    - product_id
+    joined_rows: 10
+    same_day_rows: 8
+    cross_day_rows: 2
+    source_rows: 8
+    target_rows: 8
+    matched_source_rows: 8
+    matched_target_rows: 8
+    source_fanout: 1.25
+    target_fanout: 1.25
+    matched_keys: 7
+  sales_daily_inventory_with_day:
+    join_keys:
+    - store_id
+    - product_id
+    - day
+    joined_rows: 8
+    source_rows: 8
+    target_rows: 8
+    matched_source_rows: 8
+    matched_target_rows: 8
+    source_fanout: 1.0
+    target_fanout: 1.0
+    matched_keys: 8
+  note: These SQL counts describe row matching only. They do not establish SCE abstention
+    or business safety.
+  products_hierarchy:
+    expected_valid_edge:
+    - department
+    - category
+    expected_failed_edge:
+    - category
+    - subcategory
+    failed_edge_violating_child_groups: 1
+    note: The separate positive branching test is a different fixture and does not
+      override this Phase 3 result.
+  monthly_targets:
+    rows: 0
+    consequence: No monthly-target join metrics or safety verdicts are asserted for
+      this fixture.
+expected_failed_hierarchy_edges:
+- object: products
+  parent: category
+  child: subcategory
+  violating_child_groups: 1
+  meaning: The full department/category/subcategory path is not a valid inferred hierarchy
+    for this NULL-containing fixture.

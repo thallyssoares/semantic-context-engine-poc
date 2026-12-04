@@ -15,7 +15,6 @@ from langchain_core.runnables import RunnableLambda
 from pydantic import BaseModel, PrivateAttr
 
 from sce_poc.experiments import (
-    E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT,
     E02_NVIDIA_NIM_MODEL_ID,
     E02_OPENROUTER_MODEL_ID,
     _BudgetedStructuredLLM,
@@ -375,7 +374,7 @@ def test_nvidia_nim_factory_accepts_explicit_1024_token_cap_offline() -> None:
         patch.object(
             experiments,
             "_installed_sce_commit",
-            return_value=E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT,
+            return_value="7a842bc3961e6d2d660cfad6bbc834f0bcebc481",
         ),
         patch.object(experiments, "run_live_demo", return_value={}) as run,
     ):

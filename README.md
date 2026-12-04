@@ -1,6 +1,6 @@
 # Semantic Context Engine consumer PoC
 
-This is a small synthetic retail analytics consumer of Semantic Context Engine (SCE) **0.3.0**, pinned to diagnostic candidate `37bc47966ec524c8f81dbe252a9a5f093093637d` from SCE PR #5. At the 2026-12-02 pin review, SCE `main` was still `52bef8ad2e00f1730b0b6d13c812005252a6dc73`, so this pin is a PR candidate, not a merged SCE release. Compared with `2a2d0131cebaf3efdaa2821eec67a9839cfe4afe`, this candidate preserves prompts and changes only the allowed `FamilyColumnOutput.role` values from free text to the eight-value `ColumnRole` enum; its accompanying SCE diff is tests and documentation. It installs SCE as a normal Git dependency; no SCE source, example, or test code is copied into this repository.
+This is a small synthetic retail analytics consumer of Semantic Context Engine (SCE), pinned to the integrated revision `7a842bc3961e6d2d660cfad6bbc834f0bcebc481`. The `sce-diagnostic` and `sce-role-enum` extras are compatibility aliases to that same current revision; they no longer install the historical revisions named by earlier experiment records. Historical SHA constants remain for reading old artifacts, while runtime live-run guards accept only the exact current VCS-installed SHA and reject unknown or archive-only provenance before adapter use. No provider is called by installation, offline tests, or CI.
 
 ## Install and run without a provider
 
@@ -17,7 +17,7 @@ python examples/consume_catalog.py
 pytest
 ```
 
-For the role-enumeration comparison, use a second clean environment and install `python -m pip install '.[sce-role-enum]'`; do not install both SCE extras into the same environment. `sce-diagnostic` pins `2a2d0131cebaf3efdaa2821eec67a9839cfe4afe`, while `sce-role-enum` pins `37bc47966ec524c8f81dbe252a9a5f093093637d`. Each experiment writes the actual installed VCS commit from package `direct_url.json` into `experiment_config.json`; an unknown or non-VCS commit is refused before a run instead of silently selecting another revision. The project pin currently targets the PR #5 role-enumeration candidate; it is not a merged SCE release.
+The two SCE extras currently resolve to the same integrated SHA, so they are not a historical side-by-side comparison. Each experiment writes the actual installed VCS commit from package `direct_url.json` into `experiment_config.json`; an unknown or non-VCS commit is refused before a run instead of silently selecting another revision. Historical artifacts retain their original revision identifiers.
 
 `runs/` stores local JSON evidence and is ignored by Git. E01 computes independent SQL ground truth, publishes a structural catalog, closes DuckDB, then reads the same storage through SCE's runtime view. E03 profiles approved aggregate columns; E04 samples only the synthetic fixture columns listed in `config/sampling.yaml`. Both use SCE's deterministic fake model so they exercise policy and telemetry without claiming live-model quality improvements. E05 syncs the same storage twice, then adds a structural column and checks the resulting update. E07 sends the 250-column synthetic object through the deterministic fake model as a completeness control; it makes no provider request and does not establish live-model completeness.
 
@@ -113,6 +113,8 @@ E06's `compare_models` gives each supplied model a distinct storage namespace an
 ## Runtime and evidence limits
 
 Runtime examples use the public `load_view(storage, namespace).as_tool()` API with the same storage object returned from compilation, after closing the DuckDB connection. Memory storage is process-local; this PoC does not claim persistence across process restarts. The DuckDB adapter does not expose table DDL, which SCE reports as `ddl_unavailable`; metadata and deterministic relationship evidence are evaluated separately. Artifacts record the pinned SCE revision, dataset revision, config, compilation report, structural and semantic catalog, runtime output, deterministic checks, elapsed wall time and adapter telemetry when exposed. Provider replies and credentials are not written to the experiment artifacts.
+
+The Phase 3 fixture independently verifies the `department → category` hierarchy edge; `category → subcategory` fails on one child group because the fixture includes NULL subcategories. The full path is therefore not verified for this fixture. SQL shows 10 rows for the sales/inventory join without day (8 same-day, 2 cross-day) and 8 rows when day is included; SCE reports `warning_many_to_many` for the former and `accepted` for the latter. The warning is not an abstention result or a business-safety guarantee. The Phase 3 `monthly_targets` table is empty, so this fixture provides no measured relationship evidence for targets. Broader inference coverage remains a known alpha limitation.
 
 ## Scope
 

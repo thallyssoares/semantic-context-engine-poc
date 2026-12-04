@@ -3,18 +3,20 @@
 Verifies functional dependencies:
 - Positive: product_id -> department, category, subcategory, brand (with real branching)
 - Positive: (store_id, product_id, day) -> revenue, revenue_gross, orders
-- Negative/abstention: day NOT in source_keys for sales->daily_inventory
-- Negative/abstention: department NOT in product grain for products->daily_inventory
+- Negative fixture coverage: missing days in sales->daily_inventory candidates
+- Negative semantic expectation: department is not a daily_inventory grain key
 - Hierarchy validity with branching paths
 """
 
 import duckdb
 import yaml
 
+from sce_poc.database import fixture_file
+
 
 def load_phase3_ground_truth():
     """Load Phase 3 ground truth for FD references."""
-    with open("data/ground_truth_phase3.yaml") as f:
+    with fixture_file("ground_truth_phase3.yaml").open() as f:
         return yaml.safe_load(f)
 
 
@@ -29,11 +31,11 @@ def test_fds_positive():
     conn = duckdb.connect(":memory:")
 
     # Load schema
-    with open("data/schema_fd.sql", "r") as f:
+    with fixture_file("schema_fd.sql").open("r") as f:
         conn.execute(f.read())
 
     # Load seed data
-    with open("data/seed_fd.sql", "r") as f:
+    with fixture_file("seed_fd.sql").open("r") as f:
         conn.execute(f.read())
 
     # FDs POSITIVE: product_id determines department, category, subcategory, brand
@@ -83,25 +85,24 @@ def test_fds_positive():
     conn.close()
 
 
-def test_fds_negative_abstention():
-    """Verify cases where FDs do NOT hold -- used for abstention testing.
+def test_fds_negative_sql_observations():
+    """Verify SQL fixture facts; these queries do not test SCE abstention.
 
     Tests:
-    - day NOT in source_keys for sales->daily_inventory should produce abstention (not_checked)
-    - department NOT in product grain for products->daily_inventory should produce abstention
-    - These cases should NOT be marked as accepted verdict
+    - Missing days exist for some store/product groups.
+    - Department is not a daily_inventory grain key.
+    - No SCE output or abstention verdict is asserted here.
     """
     conn = duckdb.connect(":memory:")
 
-    with open("data/schema_fd.sql", "r") as f:
+    with fixture_file("schema_fd.sql").open("r") as f:
         conn.execute(f.read())
 
-    with open("data/seed_fd.sql", "r") as f:
+    with fixture_file("seed_fd.sql").open("r") as f:
         conn.execute(f.read())
 
-    # NEGATIVE: day NOT in source_keys for sales->daily_inventory
-    # The second sales->daily_inventory relation has source_keys=[store_id, product_id]
-    # without day -- this should be abstention (not_checked), not accepted
+    # SQL observation: the store/product grouping omits the day key.
+    # The store/product grouping omits day; this SQL evidence alone is not an SCE verdict.
     missing_day_rels = conn.execute("""
         SELECT store_id, product_id,
                COUNT(DISTINCT day) AS day_count
@@ -110,9 +111,9 @@ def test_fds_negative_abstention():
         HAVING day_count < (SELECT COUNT(DISTINCT day) FROM sales)
     """).fetchall()
     # Expected: some (store_id, product_id) combos don't have all days
-    # This is the "abstention" case -- verdict should be not_checked, not accepted
+    # This is only a SQL missing-day observation; it is not an SCE verdict
     assert len(missing_day_rels) > 0, "Expected some (store_id, product_id) combos missing days"
-    print(f"Abstention case: {len(missing_day_rels)} (store_id, product_id) combos missing some days")
+    print(f"SQL missing-day observation: {len(missing_day_rels)} (store_id, product_id) combos")
 
     # Verify that no single (store_id, product_id) has all days
     all_days_combos = conn.execute("""
@@ -128,7 +129,7 @@ def test_fds_negative_abstention():
 
     # NEGATIVE: department NOT in product grain for products->daily_inventory
     # Products with department not referenced in daily_inventory grain
-    # Some products have NULL subcategory/brand -- these should be abstention cases
+    # Some products have NULL hierarchy values; SQL presence is checked, not an engine verdict.
     dept_check = conn.execute("""
         SELECT p.product_id, p.department, p.subcategory, p.brand
         FROM products p
@@ -137,12 +138,12 @@ def test_fds_negative_abstention():
         HAVING COUNT(d.day) < (SELECT COUNT(DISTINCT day) FROM sales)
     """).fetchall()
     # Some products may have department but not all days in daily_inventory
-    # This is the abstention case
+    # This is a SQL coverage observation
     abstention_count = sum(1 for r in dept_check if r[1] is not None)
     assert abstention_count > 0, "Expected some products with department but not all days in daily_inventory"
-    print(f"Abstention case: {abstention_count} products with department but missing some days in daily_inventory")
+    print(f"SQL coverage observation: {abstention_count} products with department but incomplete inventory days")
 
-    # Verify that products with NULL hierarchy fields produce abstention
+    # Verify that products with NULL hierarchy fields exist in the fixture.
     null_hierarchy_products = conn.execute("""
         SELECT product_id, department, subcategory, brand
         FROM products
@@ -162,10 +163,10 @@ def test_hierarchy_branching():
     """
     conn = duckdb.connect(":memory:")
 
-    with open("data/schema_fd.sql", "r") as f:
+    with fixture_file("schema_fd.sql").open("r") as f:
         conn.execute(f.read())
 
-    with open("data/seed_fd.sql", "r") as f:
+    with fixture_file("seed_fd.sql").open("r") as f:
         conn.execute(f.read())
 
     # Check that we have real branching: full paths and reduced paths
@@ -212,8 +213,8 @@ def main():
     test_fds_positive()
     print()
 
-    print("--- Negative/Abstention FD Tests ---")
-    test_fds_negative_abstention()
+    print("--- Negative SQL Fixture Observations ---")
+    test_fds_negative_sql_observations()
     print()
 
     print("--- Hierarchy Branching Tests ---")

@@ -19,12 +19,17 @@ OBJECTS = (
 )
 
 
-def _dataset_file(name: str) -> Path:
-    """Use checkout data in development and packaged data after installation."""
+def fixture_file(name: str) -> Path:
+    """Return a fixture path from a checkout or installed package."""
     root_file = Path(__file__).resolve().parents[2] / "data" / name
     if root_file.is_file():
         return root_file
     return Path(str(files("sce_poc").joinpath("data", name)))
+
+
+def _dataset_file(name: str) -> Path:
+    """Use checkout data in development and packaged data after installation."""
+    return fixture_file(name)
 
 
 def get_connection(database: str = ":memory:", schema_fd_path: str | None = None, seed_fd_path: str | None = None) -> duckdb.DuckDBPyConnection:
