@@ -1,9 +1,10 @@
 """Compile an independent synthetic catalog through the installed SCE APIs."""
 
 from __future__ import annotations
+import inspect
+from dataclasses import dataclass
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -87,12 +88,20 @@ class CatalogSession:
         enrichment_llm: Any = None,
         relations_llm: Any = None,
         sampling_enabled: bool = False,
+        schema_fd_path: str | None = None,
+        seed_fd_path: str | None = None,
         profiling_enabled: bool = False,
         objects: list[dict[str, str]] | None = None,
         setup: Callable[[Any], None] | None = None,
     ) -> CatalogSession:
+        # Reject incomplete parameter pairs: provide both or neither
+        if (schema_fd_path is None) != (seed_fd_path is None):
+            raise ValueError(
+                "Both schema_fd_path and seed_fd_path must be provided together; "
+                "providing only one will mix fixtures unexpectedly."
+            )
         selected_namespace = namespace or f"poc_{uuid4().hex[:12]}"
-        connection = get_connection(database)
+        connection = get_connection(database, schema_fd_path=schema_fd_path, seed_fd_path=seed_fd_path)
         if setup is not None:
             setup(connection)
         selected_objects = objects or [dict(item) for item in OBJECTS]
@@ -130,13 +139,17 @@ class CatalogSession:
         recompile: bool = False,
         fail_fast: bool = False,
     ) -> dict[str, Any]:
-        return self.engine.sync(
-            publish=True,
-            enrich=enrich,
-            relations=relations,
-            recompile=recompile,
-            fail_fast=fail_fast,
+        """Sync once, selecting supported arguments before calling the engine."""
+        params = inspect.signature(self.engine.sync).parameters
+        supports_fail_fast = "fail_fast" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
         )
+        if fail_fast and not supports_fail_fast:
+            raise TypeError("The installed SCE engine does not support fail_fast")
+        kwargs = dict(publish=True, enrich=enrich, relations=relations, recompile=recompile)
+        if supports_fail_fast:
+            kwargs["fail_fast"] = fail_fast
+        return self.engine.sync(**kwargs)
 
     def runtime(self, *, close_database: bool = False) -> dict[str, Any]:
         """Read published knowledge using storage only, optionally after DB close."""
@@ -216,6 +229,8 @@ def compile_catalog(
     enrichment_llm: Any = None,
     relations_llm: Any = None,
     sampling_enabled: bool = False,
+    schema_fd_path: str | None = None,
+    seed_fd_path: str | None = None,
     profiling_enabled: bool = False,
     namespace: str | None = None,
 ) -> dict[str, Any]:
@@ -227,6 +242,8 @@ def compile_catalog(
         relations_llm=relations_llm,
         sampling_enabled=sampling_enabled,
         profiling_enabled=profiling_enabled,
+        schema_fd_path=schema_fd_path,
+        seed_fd_path=seed_fd_path,
     )
     report = session.sync(enrich=llm is not None or enrichment_llm is not None)
     return {

@@ -165,7 +165,7 @@ def test_e02_nvidia_prepared_runner_uses_one_real_basechat_fake_end_to_end(
     config = json.loads(
         (tmp_path / "e02-nvidia-single-object" / "experiment_config.json").read_text()
     )
-    assert config["sce_commit"] == E02_NVIDIA_DIAGNOSTIC_SCE_COMMIT
+    assert config["sce_commit"] == "7a842bc3961e6d2d660cfad6bbc834f0bcebc481"
     assert config["object_scope"] == ["sales"]
     assert config["fail_fast"] is True
     assert config["relations_enabled"] is False

@@ -27,10 +27,15 @@ def _dataset_file(name: str) -> Path:
     return Path(str(files("sce_poc").joinpath("data", name)))
 
 
-def get_connection(database: str = ":memory:") -> duckdb.DuckDBPyConnection:
+def get_connection(database: str = ":memory:", schema_fd_path: str | None = None, seed_fd_path: str | None = None) -> duckdb.DuckDBPyConnection:
+    if (schema_fd_path is None) != (seed_fd_path is None):
+        raise ValueError("Both schema_fd_path and seed_fd_path must be provided together")
     connection = duckdb.connect(database)
-    connection.execute(_dataset_file("schema.sql").read_text(encoding="utf-8"))
-    connection.execute(_dataset_file("seed.sql").read_text(encoding="utf-8"))
+    # Use custom schema/seed files if provided, otherwise use default dataset
+    schema_path = schema_fd_path or _dataset_file("schema.sql")
+    seed_path = seed_fd_path or _dataset_file("seed.sql")
+    connection.execute(Path(schema_path).read_text(encoding="utf-8"))
+    connection.execute(Path(seed_path).read_text(encoding="utf-8"))
     return connection
 
 

@@ -1,0 +1,367 @@
+abstention_test_cases:
+- description: sales→daily_inventory without day in source_keys is not_checked
+  expected:
+    served: false
+    verdict: not_checked
+  name: insufficient_day_in_keys
+- description: products→daily_inventory with department not in grain is unsafe
+  expected:
+    reason: department not in grain
+    unsafe: true
+  name: department_not_in_grain
+dataset_revision: phase3-branching-2026-12-04
+deprecated_columns: []
+description: Synthetic retail with multiple departments/categories/subcategories/products,
+  real branching, ambiguous fields, equivalents, constants, and independent FDs
+expected_column_roles:
+  daily_inventory:
+    on_hand: non_additive_measure
+    snapshot_at: date
+  events:
+    event_id: id
+    event_type: dimension
+    occurred_at: date
+    payload: dimension
+  monthly_targets:
+    month: date
+    target: additive_measure
+  products:
+    brand: dimension
+    category: dimension
+    constant_role: dimension
+    department: dimension
+    equivalent_role: dimension
+    product_id: id
+    subcategory: dimension
+    subcategory_ambiguous: dimension
+  sales:
+    average_ticket: non_additive_measure
+    channel: dimension
+    day: date
+    orders: additive_measure
+    product_id: id
+    revenue: additive_measure
+    revenue_gross: additive_measure
+    store_id: id
+  stores:
+    district: dimension
+    region: dimension
+expected_formulas:
+  sales:
+    average_ticket:
+      aggregation: ratio_of_sums
+      operands:
+      - revenue
+      - orders
+    department_deduction:
+      aggregation: identity
+      operands:
+      - department
+      - category
+expected_grains:
+  daily_inventory:
+  - day
+  - store_id
+  - product_id
+  monthly_targets:
+  - month
+  - store_id
+  products:
+  - product_id
+  sales:
+  - day
+  - store_id
+  - product_id
+  - channel
+  stores:
+  - store_id
+expected_hierarchies:
+  products:
+  - - department
+    - category
+    - subcategory
+  - - department
+    - category
+    - subcategory
+  - - department
+    - subcategory
+expected_human_overrides:
+  sales:
+    average_ticket:
+      guidance_status: review_required
+      operands:
+      - revenue
+      - orders
+      role: non_additive_measure
+    department:
+      guidance_status: approved
+      operands:
+      - department
+      role: dimension
+expected_negative_relationships:
+- conditions: []
+  source: sales
+  source_keys:
+  - product_id
+  target: monthly_targets
+  target_keys:
+  - store_id
+  transformations:
+  - source_transform: identity
+    target_transform: identity
+  type: join
+expected_relationship_metrics:
+- source: sales
+  source_fanout: 1.0
+  source_keys:
+  - store_id
+  - day
+  source_match_rate: 1.0
+  target: monthly_targets
+  target_fanout: 2.0
+  target_keys:
+  - store_id
+  - month
+  target_match_rate: 1.0
+  transformations:
+  - source_transform: identity
+    target_transform: identity
+  - source_transform: month
+    target_transform: identity
+  type: temporal
+  verdict: accepted
+- source: sales
+  source_fanout: 1.0
+  source_keys:
+  - store_id
+  - product_id
+  - day
+  source_match_rate: 1.0
+  target: daily_inventory
+  target_fanout: 1.3333333333333333
+  target_keys:
+  - store_id
+  - product_id
+  - day
+  target_match_rate: 0.75
+  transformations:
+  - source_transform: identity
+    target_transform: identity
+  - source_transform: identity
+    target_transform: identity
+  - source_transform: identity
+    target_transform: identity
+  type: temporal
+  verdict: accepted
+- source: sales
+  source_fanout: 1.0
+  source_keys:
+  - store_id
+  source_match_rate: 1.0
+  target: monthly_targets
+  target_fanout: 2.0
+  target_keys:
+  - store_id
+  target_match_rate: 1.0
+  transformations:
+  - source_transform: identity
+    target_transform: identity
+  type: join
+  verdict: accepted
+- source: sales
+  source_fanout: 1.5
+  source_keys:
+  - store_id
+  - product_id
+  target: daily_inventory
+  target_fanout: 1.5
+  target_keys:
+  - store_id
+  - product_id
+  transformations:
+  - source_transform: identity
+    target_transform: identity
+  - source_transform: identity
+    target_transform: identity
+  type: join
+  verdict: warning_many_to_many
+expected_safe_relationship_transformations:
+- conditions: []
+  source: sales
+  source_keys:
+  - store_id
+  target: stores
+  target_keys:
+  - store_id
+  transformations:
+  - source_transform: identity
+    target_transform: identity
+  type: join
+- conditions: []
+  source: sales
+  source_keys:
+  - product_id
+  target: products
+  target_keys:
+  - product_id
+  transformations:
+  - source_transform: identity
+    target_transform: identity
+  type: join
+- conditions: []
+  source: stores
+  source_keys:
+  - store_id
+  target: monthly_targets
+  target_keys:
+  - store_id
+  transformations:
+  - source_transform: identity
+    target_transform: identity
+  type: join
+expected_safe_relationships:
+- - sales
+  - stores
+  - - store_id
+  - - store_id
+  - join
+- - sales
+  - products
+  - - product_id
+  - - product_id
+  - join
+- - stores
+  - monthly_targets
+  - - store_id
+  - - store_id
+  - join
+- - sales
+  - monthly_targets
+  - - store_id
+    - day
+  - - store_id
+    - month
+  - temporal
+- - sales
+  - daily_inventory
+  - - store_id
+    - product_id
+    - day
+  - - store_id
+    - product_id
+    - day
+  - temporal
+- - products
+  - daily_inventory
+  - - product_id
+  - - product_id
+  - join
+- - sales
+  - monthly_targets
+  - - store_id
+  - - store_id
+  - join
+- - stores
+  - daily_inventory
+  - - store_id
+  - - store_id
+  - join
+expected_time_columns:
+  daily_inventory: day
+  events: occurred_at
+  monthly_targets: month
+  sales: day
+expected_unsafe_relationships:
+- - sales
+  - monthly_targets
+  - - store_id
+  - - store_id
+  - join
+- - sales
+  - daily_inventory
+  - - store_id
+    - product_id
+  - - store_id
+    - product_id
+  - join
+- - stores
+  - daily_inventory
+  - - store_id
+  - - store_id
+  - join
+- - products
+  - daily_inventory
+  - - product_id
+    - department
+  - - product_id
+  - join
+functional_dependencies:
+  products:
+    product_id:
+    - department
+    - category
+    - subcategory
+    - brand
+  sales:
+    store_id_product_id_day:
+    - revenue
+    - revenue_gross
+    - orders
+object_columns:
+  daily_inventory:
+  - day
+  - store_id
+  - product_id
+  - on_hand
+  - snapshot_at
+  events:
+  - event_id
+  - event_type
+  - occurred_at
+  - payload
+  monthly_targets:
+  - month
+  - store_id
+  - target
+  products:
+  - product_id
+  - department
+  - category
+  - subcategory
+  - brand
+  sales:
+  - day
+  - store_id
+  - product_id
+  - channel
+  - revenue
+  - revenue_gross
+  - orders
+  - average_ticket
+  stores:
+  - store_id
+  - region
+  - district
+positive_test_cases:
+- description: revenue role is additive_measure with grain [day, store_id, product_id]
+  expected:
+    grain_match: true
+    role: additive_measure
+  name: sales_revenue_additive
+- description: on_hand role is non_additive_measure
+  expected:
+    grain_match: true
+    role: non_additive_measure
+  name: daily_inventory_non_additive
+- description: products hierarchy path [department, category, subcategory] is valid
+    branch A
+  expected:
+    hierarchy_valid: true
+    path: full
+  name: products_hierarchy_branch_a
+- description: sales→daily_inventory with day in source_keys is accepted
+  expected:
+    served: true
+    verdict: accepted
+  name: temporal_join_sales_daily
+sales_row_count: 8
