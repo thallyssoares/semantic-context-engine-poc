@@ -21,10 +21,7 @@ def test_sce_is_external_and_pinned_dependency() -> None:
         "expected VCS provenance for the fixed SCE dependency"
     )
     provenance = json.loads(direct_url)
-    assert provenance["vcs_info"]["commit_id"] in {
-        "2a2d0131cebaf3efdaa2821eec67a9839cfe4afe",
-        "37bc47966ec524c8f81dbe252a9a5f093093637d",
-    }
+    assert provenance["vcs_info"]["commit_id"] == "7a842bc3961e6d2d660cfad6bbc834f0bcebc481"
 
 
 def test_poc_package_is_installed_non_editably() -> None:
@@ -63,7 +60,7 @@ def test_public_sce_imports_match_pinned_release() -> None:
 def test_data_files_are_packaged_and_match_reviewable_source() -> None:
     root = Path(__file__).resolve().parents[1]
     project_data = Path(__file__).resolve().parents[1] / "src" / "sce_poc" / "data"
-    for name in ("schema.sql", "seed.sql", "ground_truth.yaml"):
+    for name in ("schema.sql", "seed.sql", "ground_truth.yaml", "schema_fd.sql", "seed_fd.sql", "ground_truth_phase3.yaml"):
         project_file = root / "data" / name
         installed_file = project_data / name
         assert project_file.read_bytes() == installed_file.read_bytes()

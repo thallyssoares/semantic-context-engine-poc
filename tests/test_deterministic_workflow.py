@@ -178,10 +178,7 @@ def test_e01_publishes_and_runtime_works_after_source_close(tmp_path: Path) -> N
     experiment_config = json.loads(
         (Path(result["artifacts"]) / "experiment_config.json").read_text()
     )
-    assert experiment_config["sce_commit"] in {
-        "2a2d0131cebaf3efdaa2821eec67a9839cfe4afe",
-        "37bc47966ec524c8f81dbe252a9a5f093093637d",
-    }
+    assert experiment_config["sce_commit"] == "7a842bc3961e6d2d660cfad6bbc834f0bcebc481"
     assert result["evaluation"]["sql_ground_truth"]["status"] == "pass"
     provenance = result["evaluation"]["evaluation_provenance"]
     evaluator_path = Path(evaluation_module.__file__)
